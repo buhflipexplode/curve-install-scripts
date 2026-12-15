@@ -295,6 +295,7 @@ key_calls=$(cat "$CS_KEY_LOG")
 assert_contains "$repoc_calls" "--root $ROOT1 -b $ROOT1/var/lib/repoc --cachedir $ROOT1/var/cache/repoc/pkg" "curvestrap passes --root, -b, and target cachedir"
 assert_contains "$repoc_calls" "-Sy" "curvestrap refreshes sync DB"
 assert_contains "$repoc_calls" "--noconfirm -S filesystem lovelibc" "curvestrap expands base with filesystem first"
+assert_contains "$repoc_calls" "oksh oksh-completion" "curvestrap base includes oksh-completion"
 assert_contains "$repoc_calls" "kestrelfs curve-install-scripts linux" "curvestrap includes kestrelfs, curve-install-scripts, and extra pkgs"
 assert_contains "$key_calls" "--init -r $ROOT1" "curvestrap -K runs repoc-key --init"
 

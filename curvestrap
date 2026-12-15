@@ -11,7 +11,7 @@ VERSION="0.3.0"
 
 DEFAULT_MIRROR='https://huggingface.co/datasets/buhflipexplode/curve-bin/resolve/main/packages/$arch'
 
-BASE_CORE_PKGS="filesystem lovelibc curio oksh credere credere-awk credere-diff \
+BASE_CORE_PKGS="filesystem lovelibc curio oksh oksh-completion credere credere-awk credere-diff \
 runit runit-curve skalibs mdevd plugd repoc ca-certificates libcurl openssl \
 libarchive zlib zstd bzip2 xz lz4 expat ncurses libedit less mandoc iana-etc \
 tzdata libcap libuuid ext4tools orsync"
