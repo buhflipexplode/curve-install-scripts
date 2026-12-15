@@ -359,6 +359,7 @@ assert_contains "$repoc_calls4" "bmake" "curvestrap base-devel includes bmake"
 assert_contains "$repoc_calls4" "curvewm" "curvestrap gui includes curvewm"
 assert_contains "$repoc_calls4" "yserver" "curvestrap gui includes yserver"
 assert_contains "$repoc_calls4" "seatd" "curvestrap gui includes seatd"
+assert_contains "$repoc_calls4" "dbus" "curvestrap gui includes dbus"
 
 # Conflicting flags
 if "$REPO_DIR/curvestrap" -G -K "$ROOT1" >/dev/null 2>&1; then

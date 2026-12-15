@@ -20,7 +20,7 @@ BASE_DEVEL_PKGS="llvm clang lld compiler-rt libc++ libunwind cmake meson bmake \
 samurai byacc om4 flex slibtool pkgconf linux-api-headers python perl libelf \
 libffi bc file"
 
-GUI_CORE_PKGS="seatd mesa wlroots curvewm foot fuzzel yserver st dmenu \
+GUI_CORE_PKGS="seatd dbus mesa wlroots curvewm foot fuzzel yserver st dmenu \
 dejavu-fonts xkeyboard-config dhcpcd opendoas sudo mg grim slurp wlr-randr \
 xdg-utils"
 
