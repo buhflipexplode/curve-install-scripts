@@ -7,7 +7,7 @@
 set -eu
 
 PROG="curve-boot"
-VERSION="0.2.0"
+VERSION="0.3.0"
 
 HELPER="${CURVE_BOOT_HELPER:-/usr/lib/curve-install-scripts/curve-boot-helper}"
 if [ ! -x "$HELPER" ]; then

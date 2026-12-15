@@ -1,0 +1,188 @@
+.\" SPDX-License-Identifier: 0BSD
+.\" Copyright (C) 2026 by buhflipexplode <buhflipexplode@proton.me>
+.Dd December 16, 2026
+.Dt REPOC-EXTRA 8
+.Os
+.Sh NAME
+.Nm repoc-extra
+.Nd fetch, build, and install Curve Linux extra source recipes
+.Sh SYNOPSIS
+.Nm
+.Op Fl hVfy
+.Op Fl C Ar dir
+.Op Fl c Ar conf
+.Op Fl u Ar url
+.Op Fl -noconfirm
+.Op Fl -nocheck
+.Ar command
+.Op Ar args ...
+.Sh DESCRIPTION
+The
+.Nm
+utility manages source recipes from the Curve Linux
+.Cm extra
+repository without requiring
+.Xr git 1
+or Podman.
+Recipe indices and
+.Pa PKGBUILD
+files are fetched over HTTPS with
+.Xr curl 1
+and verified against SHA-256 checksums recorded in
+.Pa index.tsv .
+.Pp
+When building or installing recipes,
+.Nm
+evaluates
+.Cm depends
+and
+.Cm makedepends
+with
+.Xr repoc-build 8 ,
+installs required binary packages from configured
+.Xr repoc 8
+repositories automatically, recursively resolves and builds any required
+.Cm extra
+dependencies in topological order using
+.Xr repoc-build 8
+with
+.Cm Sandbox = current
+and
+.Cm AllowLicense = * ,
+and installs the resulting archives via
+.Xr repoc 8
+.Fl U .
+.Pp
+The commands are as follows:
+.Bl -tag -width Ds
+.It Cm sync
+Download
+.Pa index.tsv
+from the extra repository into the recipe cache.
+.It Cm list
+List every recipe recorded in the cached
+.Pa index.tsv .
+.It Cm search Ar pattern ...
+Perform a case-insensitive substring search across recipe names, versions,
+and license identifiers.
+When multiple patterns are given, recipes matching all patterns are shown.
+.It Cm info Ar pkg ...
+Display metadata, dependencies, installation status, and recipe path for
+each requested package.
+.It Cm build Ar pkg ...
+Resolve dependencies and build the requested extra packages locally,
+printing the paths of the produced
+.Pa .pkg.tar.zst
+archives without installing the top-level targets.
+.It Cm install Ar pkg ...
+Resolve dependencies, build required extra recipes in topological order,
+and install each built package with
+.Xr repoc 8
+.Fl U .
+.El
+.Pp
+The following meta-aliases are expanded by
+.Cm info ,
+.Cm build ,
+and
+.Cm install :
+.Bl -tag -width Ds
+.It Cm nvidia
+Expands to
+.Cm nvidia-open ,
+.Cm nvidia-utils ,
+and
+.Cm nvidia-settings .
+.El
+.Pp
+The options are as follows:
+.Bl -tag -width Ds
+.It Fl C Ar dir , Fl -cache Ar dir
+Store cached indices, recipes, sources, and built packages under
+.Ar dir .
+By default,
+.Pa /var/cache/repoc/extra
+is used when running as root or when writable, and
+.Pa ~/.cache/repoc-extra
+is used otherwise.
+.It Fl c Ar file , Fl -config Ar file
+Read base
+.Xr repoc 8
+settings from
+.Ar file
+instead of
+.Pa /etc/repoc.conf .
+.It Fl f , Fl -force
+Rebuild and reinstall target packages even when the matching version is
+already installed.
+.It Fl h , Fl -help
+Display a usage summary and exit.
+.It Fl -nocheck
+Skip the
+.Fn check
+phase when invoking
+.Xr repoc-build 8 .
+.It Fl u Ar url , Fl -url Ar url
+Fetch recipes from
+.Ar url
+instead of the default Hugging Face extra dataset.
+Local directories and
+.Cm file://
+URLs are also accepted.
+.It Fl V , Fl -version
+Display version information and exit.
+.It Fl y , Fl -noconfirm
+Pass
+.Fl -noconfirm
+to
+.Xr repoc 8
+when installing core dependencies and built packages.
+.El
+.Sh ENVIRONMENT
+.Bl -tag -width Ds
+.It Ev JOBS
+Number of parallel build jobs passed via
+.Cm MAKEFLAGS .
+.It Ev REPOC_EXTRA_CACHE
+Default cache directory when
+.Fl C
+is not specified.
+.It Ev REPOC_EXTRA_CONF
+Default
+.Xr repoc 8
+configuration path when
+.Fl c
+is not specified.
+.It Ev REPOC_EXTRA_URL
+Default extra repository URL when
+.Fl u
+is not specified.
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /etc/repoc.conf
+Base package manager configuration.
+.It Pa /var/cache/repoc/extra/index.tsv
+System-wide cached extra recipe index.
+.It Pa ~/.cache/repoc-extra/index.tsv
+Per-user fallback recipe index cache.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+Synchronize the extra recipe index and build and install
+.Xr git 1 :
+.Pp
+.Dl $ repoc-extra sync
+.Dl $ repoc-extra install git
+.Pp
+Search for NVIDIA recipes and install the full driver stack:
+.Pp
+.Dl $ repoc-extra search nvidia
+.Dl $ repoc-extra install nvidia
+.Sh SEE ALSO
+.Xr curvestrap 8 ,
+.Xr repoc 8 ,
+.Xr repoc-build 8
+.Sh AUTHORS
+.An buhflipexplode Aq Mt buhflipexplode@proton.me

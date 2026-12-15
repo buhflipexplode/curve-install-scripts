@@ -7,7 +7,7 @@
 set -eu
 
 PROG="sv-enable"
-VERSION="0.2.0"
+VERSION="0.3.0"
 
 die() { printf '%s: error: %s\n' "$PROG" "$*" >&2; exit 1; }
 

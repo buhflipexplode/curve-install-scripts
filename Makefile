@@ -12,8 +12,8 @@ CC ?= cc
 CFLAGS ?= -O2 -Wall -Wextra -Werror
 LDFLAGS ?=
 
-SCRIPTS = curvestrap curve-chroot genfstab curve-boot sv-enable sv-disable
-MANPAGES = man/curvestrap.8 man/curve-chroot.8 man/genfstab.8
+SCRIPTS = curvestrap curve-chroot genfstab curve-boot sv-enable sv-disable repoc-extra
+MANPAGES = man/curvestrap.8 man/curve-chroot.8 man/genfstab.8 man/repoc-extra.8
 BINS = cfdisk curve-boot-helper
 
 all: $(SCRIPTS) $(BINS)
@@ -47,11 +47,13 @@ install: all
 	install -Dm755 curve-boot "$(DESTDIR)$(BINDIR)/curve-boot"
 	install -Dm755 sv-enable "$(DESTDIR)$(BINDIR)/sv-enable"
 	install -Dm755 sv-disable "$(DESTDIR)$(BINDIR)/sv-disable"
+	install -Dm755 repoc-extra "$(DESTDIR)$(BINDIR)/repoc-extra"
 	install -Dm755 cfdisk "$(DESTDIR)$(SBINDIR)/cfdisk"
 	install -Dm755 curve-boot-helper "$(DESTDIR)$(LIBDIR)/curve-install-scripts/curve-boot-helper"
 	install -Dm644 man/curvestrap.8 "$(DESTDIR)$(MANDIR)/man8/curvestrap.8"
 	install -Dm644 man/curve-chroot.8 "$(DESTDIR)$(MANDIR)/man8/curve-chroot.8"
 	install -Dm644 man/genfstab.8 "$(DESTDIR)$(MANDIR)/man8/genfstab.8"
+	install -Dm644 man/repoc-extra.8 "$(DESTDIR)$(MANDIR)/man8/repoc-extra.8"
 	install -Dm644 COPYING "$(DESTDIR)$(LICENSEDIR)/COPYING"
 
 clean:

@@ -51,11 +51,11 @@ assert_not_contains() {
 
 # ---- 1. CLI help/version/error tests ----
 
-for tool in curvestrap curve-chroot genfstab curve-boot sv-enable sv-disable cfdisk; do
+for tool in curvestrap curve-chroot genfstab curve-boot sv-enable sv-disable repoc-extra cfdisk; do
 	out=$("$REPO_DIR/$tool" --version)
-	assert_contains "$out" "$tool 0.2.0" "$tool --version"
+	assert_contains "$out" "$tool 0.3.0" "$tool --version"
 	out=$("$REPO_DIR/$tool" -V)
-	assert_contains "$out" "$tool 0.2.0" "$tool -V"
+	assert_contains "$out" "$tool 0.3.0" "$tool -V"
 	out=$("$REPO_DIR/$tool" --help)
 	assert_contains "$out" "usage: $tool" "$tool --help"
 	out=$("$REPO_DIR/$tool" -h)
@@ -501,6 +501,248 @@ CURVE_BOOT_MOUNTINFO="$CB_MI" \
 [ -f "$CB_ROOT/boot/limine/limine-bios.sys" ] && pass "curve-boot --bios installs limine-bios.sys" || fail "curve-boot --bios installs limine-bios.sys"
 cb_blog=$(cat "$CB_LIMINE_LOG")
 assert_contains "$cb_blog" "bios-install /dev/fakebios" "curve-boot --bios invokes limine bios-install"
+
+# ---- 8. repoc-extra tests ----
+
+RE_REPO="$TMP/re-repo"
+RE_CACHE="$TMP/re-cache"
+RE_BIN="$TMP/re-bin"
+RE_LOG="$TMP/re-log"
+RE_CONF="$TMP/re-repoc.conf"
+mkdir -p "$RE_REPO/gmake" "$RE_REPO/git" "$RE_REPO/nvidia-open" "$RE_REPO/nvidia-utils" "$RE_REPO/nvidia-settings" "$RE_BIN"
+
+cat > "$RE_CONF" <<'EOF'
+[options]
+RootDir = /
+DBPath = /var/lib/repoc
+CacheDir = /var/cache/repoc/pkg
+PolicyFile = /usr/share/repoc/license-policy.conf
+Architecture = x86_64
+SigLevel = Required
+
+[core]
+Server = https://example.invalid/core
+EOF
+
+cat > "$RE_REPO/gmake/PKGBUILD" <<'EOF'
+pkgname=gmake
+pkgver=4.4.1
+pkgrel=1
+pkgdesc='GNU Make'
+url='https://www.gnu.org/software/make/'
+arch='x86_64'
+license='GPL-3.0-or-later'
+depends='lovelibc'
+EOF
+
+cat > "$RE_REPO/git/PKGBUILD" <<'EOF'
+pkgname=git
+pkgver=2.50.1
+pkgrel=1
+pkgdesc='Fast distributed version control system'
+url='https://git-scm.com/'
+arch='x86_64'
+license='GPL-2.0-only'
+depends='lovelibc libcurl expat openssl pcre2 zlib'
+makedepends='perl gmake'
+EOF
+
+cat > "$RE_REPO/nvidia-open/PKGBUILD" <<'EOF'
+pkgname=nvidia-open
+pkgver=580.196.07
+pkgrel=1
+pkgdesc='NVIDIA open kernel modules'
+url='https://github.com/NVIDIA/open-gpu-kernel-modules'
+arch='x86_64'
+license='MIT AND GPL-2.0-only'
+depends='linux'
+makedepends='gmake'
+install=nvidia-open.install
+EOF
+
+cat > "$RE_REPO/nvidia-open/nvidia-open.install" <<'EOF'
+post_install() { :; }
+EOF
+
+cat > "$RE_REPO/nvidia-utils/PKGBUILD" <<'EOF'
+pkgname=nvidia-utils
+pkgver=580.196.07
+pkgrel=1
+pkgdesc='NVIDIA userspace libraries'
+url='https://www.nvidia.com/'
+arch='x86_64'
+license='LicenseRef-NVIDIA'
+depends='lovelibc nvidia-open'
+EOF
+
+cat > "$RE_REPO/nvidia-settings/PKGBUILD" <<'EOF'
+pkgname=nvidia-settings
+pkgver=580.196.07
+pkgrel=1
+pkgdesc='NVIDIA settings tool'
+url='https://github.com/NVIDIA/nvidia-settings'
+arch='x86_64'
+license='GPL-2.0-only'
+depends='lovelibc nvidia-utils'
+makedepends='gmake'
+EOF
+
+re_sha() {
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum "$1" | awk '{print $1}'
+	else
+		openssl dgst -sha256 -r "$1" | awk '{print $1}'
+	fi
+}
+
+{
+	printf 'pkgbase\tpkgver\tpkgrel\tlicense\tpath\tpkgbuild_sha256\n'
+	printf 'git\t2.50.1\t1\tGPL-2.0-only\tgit/PKGBUILD\t%s\n' "$(re_sha "$RE_REPO/git/PKGBUILD")"
+	printf 'gmake\t4.4.1\t1\tGPL-3.0-or-later\tgmake/PKGBUILD\t%s\n' "$(re_sha "$RE_REPO/gmake/PKGBUILD")"
+	printf 'nvidia-open\t580.196.07\t1\tMIT AND GPL-2.0-only\tnvidia-open/PKGBUILD\t%s\n' "$(re_sha "$RE_REPO/nvidia-open/PKGBUILD")"
+	printf 'nvidia-settings\t580.196.07\t1\tGPL-2.0-only\tnvidia-settings/PKGBUILD\t%s\n' "$(re_sha "$RE_REPO/nvidia-settings/PKGBUILD")"
+	printf 'nvidia-utils\t580.196.07\t1\tLicenseRef-NVIDIA\tnvidia-utils/PKGBUILD\t%s\n' "$(re_sha "$RE_REPO/nvidia-utils/PKGBUILD")"
+} > "$RE_REPO/index.tsv"
+
+cat > "$RE_BIN/repoc" <<'EOF'
+#!/bin/sh
+conf=""
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--config) conf=$2; shift 2 ;;
+	-Q)
+		[ "$2" = "lovelibc" ] && { echo "lovelibc 0.1-1"; exit 0; }
+		exit 1
+		;;
+	-T)
+		case "$2" in
+		lovelibc|libcurl|expat|openssl|pcre2|zlib|linux) exit 0 ;;
+		*) echo "$2"; exit 1 ;;
+		esac
+		;;
+	-Si)
+		case "$2" in
+		perl|lovelibc|libcurl|expat|openssl|pcre2|zlib|linux) echo "Name : $2"; exit 0 ;;
+		*) exit 1 ;;
+		esac
+		;;
+	-S)
+		printf 'REPOC_S %s\n' "$*" >> "$RE_LOG"
+		exit 0
+		;;
+	-U)
+		grep -q "AllowLicense = \*" "$conf" || { echo "missing AllowLicense" >&2; exit 1; }
+		grep -q "LocalFileSigLevel = Never" "$conf" || { echo "missing LocalFileSigLevel" >&2; exit 1; }
+		printf 'REPOC_U %s\n' "$*" >> "$RE_LOG"
+		exit 0
+		;;
+	*) shift ;;
+	esac
+done
+exit 0
+EOF
+
+cat > "$RE_BIN/repoc-build" <<'EOF'
+#!/bin/sh
+conf=""
+dir=""
+mode="build"
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--config) conf=$2; shift 2 ;;
+	-D) dir=$2; shift 2 ;;
+	--printsrcinfo) mode="srcinfo"; shift ;;
+	--packagelist) mode="pkglist"; shift ;;
+	*) shift ;;
+	esac
+done
+pkg=$(awk -F= '/^pkgname=/{print $2}' "$dir/PKGBUILD")
+ver=$(awk -F= '/^pkgver=/{print $2}' "$dir/PKGBUILD")
+rel=$(awk -F= '/^pkgrel=/{print $2}' "$dir/PKGBUILD")
+desc=$(awk -F= '/^pkgdesc=/{gsub(/^'\''|'\''$/,"",$2); print $2}' "$dir/PKGBUILD")
+lic=$(awk -F= '/^license=/{gsub(/^'\''|'\''$/,"",$2); print $2}' "$dir/PKGBUILD")
+deps=$(awk -F= '/^depends=/{gsub(/^'\''|'\''$/,"",$2); print $2}' "$dir/PKGBUILD")
+mdeps=$(awk -F= '/^makedepends=/{gsub(/^'\''|'\''$/,"",$2); print $2}' "$dir/PKGBUILD")
+case "$mode" in
+srcinfo)
+	printf 'pkgbase = %s\n\tpkgdesc = %s\n\tpkgver = %s\n\tpkgrel = %s\n\tarch = x86_64\n\tlicense = %s\n' "$pkg" "$desc" "$ver" "$rel" "$lic"
+	for d in $deps; do printf '\tdepends = %s\n' "$d"; done
+	for m in $mdeps; do printf '\tmakedepends = %s\n' "$m"; done
+	;;
+pkglist)
+	printf '%s-%s-%s-x86_64.pkg.tar.zst\n' "$pkg" "$ver" "$rel"
+	;;
+build)
+	grep -q "Sandbox = current" "$conf" || { echo "missing Sandbox = current" >&2; exit 1; }
+	grep -q "AllowLicense = \*" "$conf" || { echo "missing AllowLicense" >&2; exit 1; }
+	pkgdest=$(awk -F= '/^PKGDEST/{gsub(/^[[:space:]]+/,"",$2); print $2}' "$conf")
+	mkdir -p "$pkgdest"
+	: > "$pkgdest/${pkg}-${ver}-${rel}-x86_64.pkg.tar.zst"
+	printf 'BUILD %s\n' "$pkg" >> "$RE_LOG"
+	;;
+esac
+EOF
+chmod 0755 "$RE_BIN/repoc" "$RE_BIN/repoc-build"
+
+export RE_LOG
+: > "$RE_LOG"
+
+PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \
+	"$REPO_DIR/repoc-extra" -C "$RE_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" sync >/dev/null 2>&1
+[ -f "$RE_CACHE/index.tsv" ] && pass "repoc-extra sync fetches index.tsv" || fail "repoc-extra sync fetches index.tsv"
+
+re_list=$(PATH="$RE_BIN:$PATH" "$REPO_DIR/repoc-extra" -C "$RE_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" list)
+assert_contains "$re_list" "git" "repoc-extra list shows git"
+assert_contains "$re_list" "nvidia-open" "repoc-extra list shows nvidia-open"
+
+re_search=$(PATH="$RE_BIN:$PATH" "$REPO_DIR/repoc-extra" -C "$RE_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" search NVIDIA)
+assert_contains "$re_search" "nvidia-open" "repoc-extra search is case-insensitive"
+assert_contains "$re_search" "nvidia-utils" "repoc-extra search finds nvidia-utils"
+assert_not_contains "$re_search" "git" "repoc-extra search filters non-matches"
+
+re_info=$(PATH="$RE_BIN:$PATH" "$REPO_DIR/repoc-extra" -C "$RE_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" info git)
+assert_contains "$re_info" "Name            : git" "repoc-extra info prints package name"
+assert_contains "$re_info" "Make Depends    : perl gmake" "repoc-extra info prints makedepends"
+
+PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \
+	"$REPO_DIR/repoc-extra" -C "$RE_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" install --noconfirm git >/dev/null 2>&1
+re_log_git=$(cat "$RE_LOG")
+assert_contains "$re_log_git" "REPOC_S -S --needed --noconfirm perl" "repoc-extra install installs missing core makedepends"
+assert_contains "$re_log_git" "BUILD gmake" "repoc-extra install builds extra dep gmake"
+assert_contains "$re_log_git" "BUILD git" "repoc-extra install builds target git"
+_gmake_ln=$(grep -n "^BUILD gmake$" "$RE_LOG" | cut -d: -f1)
+_git_ln=$(grep -n "^BUILD git$" "$RE_LOG" | cut -d: -f1)
+[ -n "$_gmake_ln" ] && [ -n "$_git_ln" ] && [ "$_gmake_ln" -lt "$_git_ln" ] && \
+	pass "repoc-extra builds gmake before git (topological order)" || \
+	fail "repoc-extra builds gmake before git (topological order)"
+
+: > "$RE_LOG"
+PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \
+	"$REPO_DIR/repoc-extra" -C "$RE_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" install --noconfirm nvidia >/dev/null 2>&1
+[ -f "$RE_CACHE/extra/nvidia-open/nvidia-open.install" ] && \
+	pass "repoc-extra fetches sibling .install scriptlet" || \
+	fail "repoc-extra fetches sibling .install scriptlet"
+_nopen_ln=$(grep -n "^BUILD nvidia-open$" "$RE_LOG" | cut -d: -f1)
+_nutil_ln=$(grep -n "^BUILD nvidia-utils$" "$RE_LOG" | cut -d: -f1)
+_nset_ln=$(grep -n "^BUILD nvidia-settings$" "$RE_LOG" | cut -d: -f1)
+[ -n "$_nopen_ln" ] && [ -n "$_nutil_ln" ] && [ -n "$_nset_ln" ] && \
+	[ "$_nopen_ln" -lt "$_nutil_ln" ] && [ "$_nutil_ln" -lt "$_nset_ln" ] && \
+	pass "repoc-extra expands nvidia meta-alias in topological order" || \
+	fail "repoc-extra expands nvidia meta-alias in topological order"
+
+: > "$RE_LOG"
+re_bld=$(PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \
+	"$REPO_DIR/repoc-extra" -C "$RE_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" build gmake)
+assert_contains "$re_bld" "gmake-4.4.1-1-x86_64.pkg.tar.zst" "repoc-extra build outputs package path"
+assert_not_contains "$(cat "$RE_LOG")" "REPOC_U" "repoc-extra build does not invoke repoc -U"
+
+rm -rf "$RE_CACHE/extra/gmake"
+printf '# tampered\n' >> "$RE_REPO/gmake/PKGBUILD"
+if PATH="$RE_BIN:$PATH" "$REPO_DIR/repoc-extra" -C "$RE_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" info gmake >/dev/null 2>&1; then
+	fail "repoc-extra rejects PKGBUILD with SHA-256 mismatch"
+else
+	pass "repoc-extra rejects PKGBUILD with SHA-256 mismatch"
+fi
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

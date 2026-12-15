@@ -1,0 +1,886 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (C) 2026 by buhflipexplode <buhflipexplode@proton.me>
+#
+# repoc-extra: sync, search, inspect, build, and install Curve Linux extra
+# source recipes via HTTPS without requiring git or Podman.
+
+set -eu
+
+PROG="repoc-extra"
+VERSION="0.3.0"
+
+DEFAULT_URL="https://huggingface.co/datasets/buhflipexplode/extra"
+SYS_CACHE="/var/cache/repoc/extra"
+DEFAULT_CONF="/etc/repoc.conf"
+
+REPO_URL="${REPOC_EXTRA_URL:-$DEFAULT_URL}"
+CACHE_OVERRIDE="${REPOC_EXTRA_CACHE:-}"
+REPOC_CONF="${REPOC_EXTRA_CONF:-$DEFAULT_CONF}"
+FORCE=0
+NOCONFIRM=0
+NOCHECK=0
+
+WORK_TMP=""
+
+warn() {
+	printf '%s: warning: %s\n' "$PROG" "$*" >&2
+}
+
+note() {
+	printf '%s: %s\n' "$PROG" "$*" >&2
+}
+
+die() {
+	printf '%s: error: %s\n' "$PROG" "$*" >&2
+	exit 1
+}
+
+die_usage() {
+	printf '%s: error: %s\n' "$PROG" "$*" >&2
+	exit 2
+}
+
+cleanup() {
+	if [ -n "$WORK_TMP" ] && [ -d "$WORK_TMP" ]; then
+		rm -rf "$WORK_TMP"
+		WORK_TMP=""
+	fi
+}
+
+trap 'cleanup' EXIT
+trap 'cleanup; trap - INT; kill -INT $$' INT
+trap 'cleanup; trap - TERM; kill -TERM $$' TERM
+
+usage() {
+	cat <<EOF
+usage: $PROG [-hVfy] [-C <dir>] [-c <conf>] [-u <url>] [--noconfirm] [--nocheck] <command> [<args>...]
+
+Manage Curve Linux extra source recipes without requiring git or Podman.
+
+Commands:
+  sync                  Fetch the extra repository index via HTTPS
+  list                  List all available extra recipes
+  search <pattern>...   Search extra recipes by name, version, or license
+  info <pkg>...         Show recipe metadata and dependencies
+  build <pkg>...        Fetch and build extra recipes locally
+  install <pkg>...      Resolve dependencies, build, and install extra recipes
+
+Meta-aliases:
+  nvidia                Expands to: nvidia-open nvidia-utils nvidia-settings
+
+Options:
+  -C, --cache <dir>     Override recipe cache directory
+  -c, --config <file>   Override repoc configuration file (default: /etc/repoc.conf)
+  -u, --url <url>       Override extra repository URL
+  -f, --force           Rebuild even if the package is already up to date
+  -y, --noconfirm       Pass --noconfirm to repoc during installation
+  --nocheck             Skip PKGBUILD check() phase during repoc-build
+  -h, --help            Display this usage summary and exit
+  -V, --version         Display version information and exit
+EOF
+}
+
+user_cache_dir() {
+	if [ -n "${XDG_CACHE_HOME:-}" ]; then
+		printf '%s/repoc-extra\n' "${XDG_CACHE_HOME%/}"
+	elif [ -n "${HOME:-}" ]; then
+		printf '%s/.cache/repoc-extra\n' "${HOME%/}"
+	else
+		printf '/tmp/repoc-extra-%s\n' "$(id -u)"
+	fi
+}
+
+pick_write_cache() {
+	if [ -n "$CACHE_OVERRIDE" ]; then
+		printf '%s\n' "${CACHE_OVERRIDE%/}"
+		return 0
+	fi
+	if [ "$(id -u)" -eq 0 ]; then
+		printf '%s\n' "$SYS_CACHE"
+		return 0
+	fi
+	if [ -d "$SYS_CACHE" ] && [ -w "$SYS_CACHE" ]; then
+		printf '%s\n' "$SYS_CACHE"
+		return 0
+	fi
+	if [ ! -e "$SYS_CACHE" ] && [ -d /var/cache/repoc ] && [ -w /var/cache/repoc ]; then
+		printf '%s\n' "$SYS_CACHE"
+		return 0
+	fi
+	user_cache_dir
+}
+
+pick_read_cache() {
+	if [ -n "$CACHE_OVERRIDE" ]; then
+		printf '%s\n' "${CACHE_OVERRIDE%/}"
+		return 0
+	fi
+	_uc=$(user_cache_dir)
+	if [ -r "$_uc/index.tsv" ] && [ -r "$SYS_CACHE/index.tsv" ]; then
+		if [ "$_uc/index.tsv" -nt "$SYS_CACHE/index.tsv" ]; then
+			printf '%s\n' "$_uc"
+		else
+			printf '%s\n' "$SYS_CACHE"
+		fi
+		return 0
+	fi
+	if [ -r "$_uc/index.tsv" ]; then
+		printf '%s\n' "$_uc"
+		return 0
+	fi
+	if [ -r "$SYS_CACHE/index.tsv" ]; then
+		printf '%s\n' "$SYS_CACHE"
+		return 0
+	fi
+	pick_write_cache
+}
+
+sha256_file() {
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum "$1" | awk '{print $1}'
+	elif command -v openssl >/dev/null 2>&1; then
+		openssl dgst -sha256 -r "$1" | awk '{print $1}'
+	else
+		die "neither sha256sum nor openssl is available for checksum verification"
+	fi
+}
+
+fetch_rel() {
+	_rel=$1
+	_dest=$2
+	_base=${REPO_URL%/}
+
+	case "$_base" in
+	file://*)
+		_lroot=${_base#file://}
+		if [ -f "$_lroot/resolve/main/$_rel" ]; then
+			cp "$_lroot/resolve/main/$_rel" "$_dest"
+		elif [ -f "$_lroot/$_rel" ]; then
+			cp "$_lroot/$_rel" "$_dest"
+		else
+			return 1
+		fi
+		;;
+	/*)
+		if [ -f "$_base/resolve/main/$_rel" ]; then
+			cp "$_base/resolve/main/$_rel" "$_dest"
+		elif [ -f "$_base/$_rel" ]; then
+			cp "$_base/$_rel" "$_dest"
+		else
+			return 1
+		fi
+		;;
+	*)
+		command -v curl >/dev/null 2>&1 || die "curl is required to fetch extra recipes"
+		curl -fsSL --retry 3 --connect-timeout 15 -o "$_dest" "$_base/resolve/main/$_rel"
+		;;
+	esac
+}
+
+ensure_work_tmp() {
+	if [ -z "$WORK_TMP" ]; then
+		WORK_TMP=$(mktemp -d "${TMPDIR:-/tmp}/repoc-extra.XXXXXX")
+		chmod 0755 "$WORK_TMP"
+	fi
+}
+
+run_as_root() {
+	if [ "${REPOC_EXTRA_SUDO:-}" = "none" ] || [ "$(id -u)" -eq 0 ]; then
+		"$@"
+		return $?
+	fi
+	if [ -n "${REPOC_EXTRA_SUDO:-}" ]; then
+		"$REPOC_EXTRA_SUDO" "$@"
+		return $?
+	fi
+	if command -v sudo >/dev/null 2>&1; then
+		sudo "$@"
+	elif command -v doas >/dev/null 2>&1; then
+		doas "$@"
+	else
+		die "root privileges required for '$1' (install sudo or doas, or run as root)"
+	fi
+}
+
+expand_aliases() {
+	for _a in "$@"; do
+		case "$_a" in
+		nvidia)
+			printf '%s\n' nvidia-open nvidia-utils nvidia-settings
+			;;
+		*)
+			printf '%s\n' "$_a"
+			;;
+		esac
+	done
+}
+
+do_sync() {
+	_cache=$(pick_write_cache)
+	mkdir -p "$_cache"
+	chmod 0755 "$_cache" 2>/dev/null || true
+	ensure_work_tmp
+	_tmpidx="$WORK_TMP/index.tsv.new"
+	fetch_rel "index.tsv" "$_tmpidx" || die "failed to fetch index.tsv from $REPO_URL"
+	_hdr=$(head -n 1 "$_tmpidx" || true)
+	case "$_hdr" in
+	"pkgbase	pkgver	pkgrel	license	path	pkgbuild_sha256"*) ;;
+	*) die "fetched index.tsv has unexpected header" ;;
+	esac
+	chmod 0644 "$_tmpidx"
+	mv "$_tmpidx" "$_cache/index.tsv"
+	_count=$(awk 'NR > 1 && NF >= 6 { n++ } END { print n + 0 }' "$_cache/index.tsv")
+	note "synced $_count recipes to $_cache/index.tsv"
+}
+
+ensure_index() {
+	_rcache=$(pick_read_cache)
+	if [ ! -r "$_rcache/index.tsv" ]; then
+		note "index.tsv not found in cache; syncing from $REPO_URL"
+		do_sync
+		_rcache=$(pick_read_cache)
+	fi
+	[ -r "$_rcache/index.tsv" ] || die "cannot read $_rcache/index.tsv (run '$PROG sync')"
+	printf '%s/index.tsv\n' "$_rcache"
+}
+
+lookup_index_row() {
+	_idx=$1
+	_pkg=$2
+	awk -F '	' -v p="$_pkg" 'NR > 1 && $1 == p { print $0; found = 1; exit } END { exit (found ? 0 : 1) }' "$_idx"
+}
+
+write_repoc_confs() {
+	_wcache=$1
+	ensure_work_tmp
+	_pkgdest="$_wcache/pkg"
+	_srcdest="$_wcache/sources"
+	_builddir="$WORK_TMP/build"
+	mkdir -p "$_pkgdest" "$_srcdest" "$_builddir"
+	chmod 0755 "$_pkgdest" "$_srcdest" "$_builddir" 2>/dev/null || true
+
+	_jobs="${JOBS:-}"
+	if [ -z "$_jobs" ]; then
+		_jobs=$(nproc 2>/dev/null || echo 2)
+	fi
+	export JOBS="$_jobs"
+
+	INSTALL_CONF="$WORK_TMP/install.conf"
+	BUILD_CONF="$WORK_TMP/build.conf"
+
+	if [ -r "$REPOC_CONF" ]; then
+		awk '
+			BEGIN { sect = ""; injected = 0 }
+			/^[[:space:]]*\[options\][[:space:]]*$/ {
+				sect = "options"
+				print
+				print "AllowLicense = *"
+				print "LocalFileSigLevel = Never"
+				injected = 1
+				next
+			}
+			/^[[:space:]]*\[.*\][[:space:]]*$/ {
+				sect = "other"
+				print
+				next
+			}
+			sect == "options" && /^[[:space:]]*(LocalFileSigLevel|AllowLicense)[[:space:]]*=/ {
+				next
+			}
+			{ print }
+			END {
+				if (!injected) {
+					print "[options]"
+					print "AllowLicense = *"
+					print "LocalFileSigLevel = Never"
+				}
+			}
+		' "$REPOC_CONF" > "$INSTALL_CONF"
+
+		awk -v pkgd="$_pkgdest" -v srcd="$_srcdest" -v bdir="$_builddir" -v jobs="$_jobs" '
+			BEGIN { sect = ""; injected = 0 }
+			/^[[:space:]]*\[options\][[:space:]]*$/ {
+				sect = "options"
+				print
+				print "AllowLicense = *"
+				print "LocalFileSigLevel = Never"
+				print "Sandbox = current"
+				injected = 1
+				next
+			}
+			/^[[:space:]]*\[build\][[:space:]]*$/ {
+				sect = "build"
+				print
+				next
+			}
+			/^[[:space:]]*\[.*\][[:space:]]*$/ {
+				sect = "other"
+				print
+				next
+			}
+			sect == "options" && /^[[:space:]]*(LocalFileSigLevel|AllowLicense|Sandbox)[[:space:]]*=/ {
+				next
+			}
+			sect == "build" && /^[[:space:]]*(PKGDEST|SRCDEST|BUILDDIR|MAKEFLAGS)[[:space:]]*=/ {
+				next
+			}
+			{ print }
+			END {
+				if (!injected) {
+					print "[options]"
+					print "AllowLicense = *"
+					print "LocalFileSigLevel = Never"
+					print "Sandbox = current"
+				}
+				print ""
+				print "[build]"
+				print "PKGDEST = " pkgd
+				print "SRCDEST = " srcd
+				print "BUILDDIR = " bdir
+				print "MAKEFLAGS = -j" jobs
+			}
+		' "$REPOC_CONF" > "$BUILD_CONF"
+	else
+		cat > "$INSTALL_CONF" <<EOF
+[options]
+RootDir = /
+DBPath = /var/lib/repoc
+CacheDir = /var/cache/repoc/pkg
+PolicyFile = /usr/share/repoc/license-policy.conf
+Architecture = x86_64
+AllowLicense = *
+LocalFileSigLevel = Never
+EOF
+		cat > "$BUILD_CONF" <<EOF
+[options]
+RootDir = /
+DBPath = /var/lib/repoc
+CacheDir = /var/cache/repoc/pkg
+PolicyFile = /usr/share/repoc/license-policy.conf
+Architecture = x86_64
+AllowLicense = *
+LocalFileSigLevel = Never
+Sandbox = current
+
+[build]
+PKGDEST = $_pkgdest
+SRCDEST = $_srcdest
+BUILDDIR = $_builddir
+MAKEFLAGS = -j$_jobs
+EOF
+	fi
+	chmod 0644 "$INSTALL_CONF" "$BUILD_CONF"
+}
+
+# Fetch a recipe directory into <write_cache>/extra/<pkg> and verify PKGBUILD SHA-256.
+fetch_recipe() {
+	_idx=$1
+	_wcache=$2
+	_pkg=$3
+
+	_row=$(lookup_index_row "$_idx" "$_pkg") || die "recipe '$_pkg' not found in extra index"
+	_rpath=$(printf '%s\n' "$_row" | awk -F '	' '{print $5}')
+	_rsha=$(printf '%s\n' "$_row" | awk -F '	' '{print $6}')
+	_rsub=$(dirname -- "$_rpath")
+	_rdir="$_wcache/extra/$_pkg"
+	mkdir -p "$_rdir"
+
+	_need_fetch=1
+	if [ -f "$_rdir/PKGBUILD" ]; then
+		_cursha=$(sha256_file "$_rdir/PKGBUILD")
+		if [ "$_cursha" = "$_rsha" ]; then
+			_need_fetch=0
+		fi
+	fi
+
+	if [ "$_need_fetch" -eq 1 ]; then
+		ensure_work_tmp
+		_tmppb="$WORK_TMP/PKGBUILD.$_pkg"
+		fetch_rel "$_rpath" "$_tmppb" || die "failed to fetch $_rpath from $REPO_URL"
+		_gotsha=$(sha256_file "$_tmppb")
+		if [ "$_gotsha" != "$_rsha" ]; then
+			rm -f "$_tmppb"
+			die "SHA-256 mismatch for $_rpath (expected $_rsha, got $_gotsha)"
+		fi
+		chmod 0644 "$_tmppb"
+		mv "$_tmppb" "$_rdir/PKGBUILD"
+	fi
+
+	# Fetch any install scriptlet referenced in PKGBUILD before repoc-build evals it.
+	_insts=$(awk '
+		/^[[:space:]]*install=/ {
+			sub(/^[[:space:]]*install=/, "")
+			gsub(/["'\'']/, "")
+			sub(/[[:space:]]*#.*/, "")
+			gsub(/[[:space:]]+$/, "")
+			if (length($0) > 0) print
+		}
+	' "$_rdir/PKGBUILD")
+	for _if in $_insts; do
+		if [ "$_need_fetch" -eq 1 ] || [ ! -f "$_rdir/$_if" ]; then
+			fetch_rel "$_rsub/$_if" "$_rdir/$_if" || die "failed to fetch recipe file $_rsub/$_if"
+			chmod 0644 "$_rdir/$_if"
+		fi
+	done
+
+	# After install scriptlet is present, evaluate SRCINFO to fetch any local source files.
+	if command -v repoc-build >/dev/null 2>&1 && [ -n "${BUILD_CONF:-}" ]; then
+		_srcs=$(repoc-build --config "$BUILD_CONF" -D "$_rdir" --printsrcinfo 2>/dev/null | awk '
+			/^[[:space:]]*source[[:space:]]*=/ {
+				sub(/^[[:space:]]*source[[:space:]]*=[[:space:]]*/, "")
+				if (index($0, "://") == 0) {
+					sub(/^.*::/, "")
+					if (length($0) > 0) print
+				}
+			}
+		' || true)
+		for _sf in $_srcs; do
+			if [ "$_need_fetch" -eq 1 ] || [ ! -f "$_rdir/$_sf" ]; then
+				fetch_rel "$_rsub/$_sf" "$_rdir/$_sf" || die "failed to fetch local source $_rsub/$_sf"
+				chmod 0644 "$_rdir/$_sf"
+			fi
+		done
+	fi
+
+	printf '%s\n' "$_rdir"
+}
+
+do_list() {
+	_idx=$(ensure_index)
+	awk -F '	' 'NR > 1 && NF >= 4 { printf "%-28s %-18s %s\n", $1, $2 "-" $3, $4 }' "$_idx"
+}
+
+do_search() {
+	[ $# -gt 0 ] || die_usage "search requires at least one pattern"
+	_idx=$(ensure_index)
+	_matches=$(cat "$_idx" | awk -F '	' 'NR > 1 && NF >= 4 { print $1 "\t" $2 "-" $3 "\t" $4 }')
+	for _pat in "$@"; do
+		_lpat=$(printf '%s' "$_pat" | tr '[:upper:]' '[:lower:]')
+		_matches=$(printf '%s\n' "$_matches" | awk -v pat="$_lpat" '
+			length($0) > 0 && index(tolower($0), pat) > 0 { print }
+		')
+	done
+	if [ -z "$_matches" ]; then
+		note "no matching recipes found"
+		return 1
+	fi
+	printf '%s\n' "$_matches" | awk -F '	' 'length($0) > 0 { printf "%-28s %-18s %s\n", $1, $2, $3 }'
+}
+
+do_info() {
+	[ $# -gt 0 ] || die_usage "info requires at least one package name"
+	_idx=$(ensure_index)
+	_wcache=$(pick_write_cache)
+	mkdir -p "$_wcache"
+	write_repoc_confs "$_wcache"
+
+	_targets=$(expand_aliases "$@")
+	_first=1
+	for _pkg in $_targets; do
+		if [ "$_first" -eq 0 ]; then
+			printf '\n'
+		fi
+		_first=0
+		_row=$(lookup_index_row "$_idx" "$_pkg") || die "recipe '$_pkg' not found in extra index"
+		_iver=$(printf '%s\n' "$_row" | awk -F '	' '{print $2}')
+		_irel=$(printf '%s\n' "$_row" | awk -F '	' '{print $3}')
+		_ilic=$(printf '%s\n' "$_row" | awk -F '	' '{print $4}')
+		_ipath=$(printf '%s\n' "$_row" | awk -F '	' '{print $5}')
+		_rdir=$(fetch_recipe "$_idx" "$_wcache" "$_pkg")
+
+		_inst="no"
+		if command -v repoc >/dev/null 2>&1; then
+			_q=$(repoc --config "$REPOC_CONF" -Q "$_pkg" 2>/dev/null || true)
+			if [ -n "$_q" ]; then
+				_inst=$(printf '%s' "$_q" | awk '{print $2}')
+			fi
+		fi
+
+		if command -v repoc-build >/dev/null 2>&1; then
+			_si=$(repoc-build --config "$BUILD_CONF" -D "$_rdir" --printsrcinfo 2>/dev/null || true)
+		else
+			_si=""
+		fi
+
+		if [ -n "$_si" ]; then
+			printf '%s\n' "$_si" | awk -v inst="$_inst" -v rpath="$_ipath" '
+				function add(arr, val) {
+					if (arr == "") return val
+					return arr " " val
+				}
+				{
+					line = $0
+					sub(/^[[:space:]]+/, "", line)
+					eq = index(line, " = ")
+					if (eq == 0) next
+					k = substr(line, 1, eq - 1)
+					v = substr(line, eq + 3)
+					if (k == "pkgbase" && name == "") name = v
+					else if (k == "pkgver" && ver == "") ver = v
+					else if (k == "pkgrel" && rel == "") rel = v
+					else if (k == "pkgdesc" && desc == "") desc = v
+					else if (k == "url" && url == "") url = v
+					else if (k == "arch") arch = add(arch, v)
+					else if (k == "license") lic = add(lic, v)
+					else if (k == "depends") deps = add(deps, v)
+					else if (k == "makedepends") mdeps = add(mdeps, v)
+				}
+				END {
+					printf "Name            : %s\n", name
+					printf "Version         : %s-%s\n", ver, rel
+					printf "Description     : %s\n", (desc != "" ? desc : "None")
+					printf "URL             : %s\n", (url != "" ? url : "None")
+					printf "Architecture    : %s\n", (arch != "" ? arch : "x86_64")
+					printf "Licenses        : %s\n", (lic != "" ? lic : "None")
+					printf "Depends On      : %s\n", (deps != "" ? deps : "None")
+					printf "Make Depends    : %s\n", (mdeps != "" ? mdeps : "None")
+					printf "Installed       : %s\n", inst
+					printf "Recipe Path     : %s\n", rpath
+				}
+			'
+		else
+			printf 'Name            : %s\n' "$_pkg"
+			printf 'Version         : %s-%s\n' "$_iver" "$_irel"
+			printf 'Licenses        : %s\n' "$_ilic"
+			printf 'Installed       : %s\n' "$_inst"
+			printf 'Recipe Path     : %s\n' "$_ipath"
+		fi
+	done
+}
+
+file_has_line() {
+	[ -f "$1" ] && grep -qxF -- "$2" "$1"
+}
+
+file_remove_line() {
+	if [ -f "$1" ]; then
+		grep -vxF -- "$2" "$1" > "$1.tmp" || true
+		mv "$1.tmp" "$1"
+	fi
+}
+
+dep_satisfied_locally() {
+	_dep=$1
+	repoc --config "$REPOC_CONF" -T "$_dep" >/dev/null 2>&1
+}
+
+dep_in_core() {
+	_name=$1
+	if repoc --config "$REPOC_CONF" -Si "$_name" >/dev/null 2>&1; then
+		return 0
+	fi
+	if [ ! -f "$WORK_TMP/core_synced" ]; then
+		: > "$WORK_TMP/core_synced"
+		if run_as_root repoc --config "$REPOC_CONF" -Sy >/dev/null 2>&1; then
+			repoc --config "$REPOC_CONF" -Si "$_name" >/dev/null 2>&1
+			return $?
+		fi
+	fi
+	return 1
+}
+
+# Post-order DFS dependency resolver. Body runs in a subshell so every shell
+# variable is strictly local to its recursion frame while state files persist.
+resolve_extra() {
+	(
+		pkg=$1
+		is_explicit=$2
+
+		if file_has_line "$WORK_TMP/visited" "$pkg"; then
+			exit 0
+		fi
+		if file_has_line "$WORK_TMP/visiting" "$pkg"; then
+			die "dependency cycle detected involving '$pkg'"
+		fi
+		printf '%s\n' "$pkg" >> "$WORK_TMP/visiting"
+
+		row=$(lookup_index_row "$INDEX_FILE" "$pkg") || die "recipe '$pkg' not found in extra index"
+		iver=$(printf '%s\n' "$row" | awk -F '	' '{print $2}')
+		irel=$(printf '%s\n' "$row" | awk -F '	' '{print $3}')
+		want_ver="${iver}-${irel}"
+
+		need_build=1
+		if [ "$CMD" = "install" ] && [ "$FORCE" -eq 0 ]; then
+			inst_line=$(repoc --config "$REPOC_CONF" -Q "$pkg" 2>/dev/null || true)
+			if [ "$inst_line" = "$pkg $want_ver" ]; then
+				need_build=0
+				if [ "$is_explicit" -eq 1 ]; then
+					note "$pkg $want_ver is up to date -- skipping (use -f to force rebuild)"
+				fi
+			fi
+		elif [ "$CMD" = "build" ] && [ "$is_explicit" -eq 0 ] && [ "$FORCE" -eq 0 ]; then
+			if dep_satisfied_locally "$pkg"; then
+				need_build=0
+			fi
+		fi
+
+		if [ "$need_build" -eq 1 ]; then
+			rdir=$(fetch_recipe "$INDEX_FILE" "$WRITE_CACHE" "$pkg")
+			si=$(repoc-build --config "$BUILD_CONF" -D "$rdir" --printsrcinfo) || \
+				die "repoc-build --printsrcinfo failed for '$pkg'"
+
+			deps=$(printf '%s\n' "$si" | awk -v nocheck="$NOCHECK" '
+				{
+					line = $0
+					sub(/^[[:space:]]+/, "", line)
+					eq = index(line, " = ")
+					if (eq == 0) next
+					k = substr(line, 1, eq - 1)
+					v = substr(line, eq + 3)
+					if (k == "depends" || k == "makedepends" || (nocheck == 0 && k == "checkdepends")) {
+						if (!seen[v]++) print v
+					}
+				}
+			')
+
+			for dep in $deps; do
+				# Strip version operators to obtain bare package name.
+				depname=${dep%%[<>=]*}
+				[ -n "$depname" ] || continue
+
+				# Skip self-references (e.g. split packages or provides).
+				[ "$depname" = "$pkg" ] && continue
+
+				# Skip if already satisfied by installed packages.
+				if dep_satisfied_locally "$dep"; then
+					continue
+				fi
+
+				# Ignore bare soname tokens when the owning package is handled separately.
+				case "$depname" in
+				*.so|*.so.*) continue ;;
+				esac
+
+				if dep_in_core "$depname"; then
+					if ! file_has_line "$WORK_TMP/core_deps" "$depname"; then
+						printf '%s\n' "$depname" >> "$WORK_TMP/core_deps"
+					fi
+				elif lookup_index_row "$INDEX_FILE" "$depname" >/dev/null 2>&1; then
+					resolve_extra "$depname" 0
+				else
+					die "unresolved dependency '$dep' required by '$pkg'"
+				fi
+			done
+
+			if ! file_has_line "$WORK_TMP/extra_order" "$pkg"; then
+				printf '%s\n' "$pkg" >> "$WORK_TMP/extra_order"
+			fi
+		fi
+
+		file_remove_line "$WORK_TMP/visiting" "$pkg"
+		printf '%s\n' "$pkg" >> "$WORK_TMP/visited"
+	)
+}
+
+do_build_or_install() {
+	[ $# -gt 0 ] || die_usage "$CMD requires at least one package name"
+	command -v repoc >/dev/null 2>&1 || die "repoc is not installed"
+	command -v repoc-build >/dev/null 2>&1 || die "repoc-build is not installed"
+
+	INDEX_FILE=$(ensure_index)
+	WRITE_CACHE=$(pick_write_cache)
+	mkdir -p "$WRITE_CACHE"
+	write_repoc_confs "$WRITE_CACHE"
+
+	: > "$WORK_TMP/visiting"
+	: > "$WORK_TMP/visited"
+	: > "$WORK_TMP/extra_order"
+	: > "$WORK_TMP/core_deps"
+
+	_targets=$(expand_aliases "$@")
+	for _t in $_targets; do
+		lookup_index_row "$INDEX_FILE" "$_t" >/dev/null 2>&1 || \
+			die "recipe '$_t' not found in extra index (try '$PROG sync' or '$PROG search $_t')"
+	done
+
+	for _t in $_targets; do
+		resolve_extra "$_t" 1
+	done
+
+	_core_list=$(cat "$WORK_TMP/core_deps")
+	_extra_list=$(cat "$WORK_TMP/extra_order")
+
+	if [ -n "$_core_list" ]; then
+		note "installing core dependencies: $(printf '%s' "$_core_list" | tr '\n' ' ')"
+		# shellcheck disable=SC2086
+		if [ "$NOCONFIRM" -eq 1 ]; then
+			run_as_root repoc --config "$REPOC_CONF" -S --needed --noconfirm $_core_list
+		else
+			run_as_root repoc --config "$REPOC_CONF" -S --needed $_core_list
+		fi
+	fi
+
+	if [ -z "$_extra_list" ]; then
+		note "nothing to build"
+		return 0
+	fi
+
+	note "build order: $(printf '%s' "$_extra_list" | tr '\n' ' ')"
+	_sde="${SOURCE_DATE_EPOCH:-$(date +%s)}"
+	_pkgdest="$WRITE_CACHE/pkg"
+	_dbpath="/var/lib/repoc"
+	if [ -r "$REPOC_CONF" ]; then
+		_cfg_db=$(awk -F '=' '
+			/^[[:space:]]*\[options\][[:space:]]*$/ { in_opt = 1; next }
+			/^[[:space:]]*\[.*\][[:space:]]*$/ { in_opt = 0; next }
+			in_opt && /^[[:space:]]*DBPath[[:space:]]*=/ {
+				v = $2
+				gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+				print v
+				exit
+			}
+		' "$REPOC_CONF")
+		[ -n "$_cfg_db" ] && _dbpath=$_cfg_db
+	fi
+
+	for _epkg in $_extra_list; do
+		_rdir="$WRITE_CACHE/extra/$_epkg"
+		_plist=$(repoc-build --config "$BUILD_CONF" -D "$_rdir" --packagelist) || \
+			die "repoc-build --packagelist failed for '$_epkg'"
+
+		note "building $_epkg from $_rdir"
+		if [ "$NOCHECK" -eq 1 ]; then
+			SOURCE_DATE_EPOCH="$_sde" repoc-build --config "$BUILD_CONF" -b "$_dbpath" -D "$_rdir" -f -c --nocheck
+		else
+			SOURCE_DATE_EPOCH="$_sde" repoc-build --config "$BUILD_CONF" -b "$_dbpath" -D "$_rdir" -f -c
+		fi
+
+		_built_files=""
+		for _pf in $_plist; do
+			_full="$_pkgdest/$_pf"
+			[ -f "$_full" ] || die "expected built package not found: $_full"
+			_built_files="$_built_files $_full"
+		done
+
+		if [ "$CMD" = "install" ]; then
+			note "installing built package(s) for $_epkg"
+			# shellcheck disable=SC2086
+			if [ "$NOCONFIRM" -eq 1 ]; then
+				run_as_root repoc --config "$INSTALL_CONF" -U --noconfirm $_built_files
+			else
+				run_as_root repoc --config "$INSTALL_CONF" -U $_built_files
+			fi
+		else
+			for _pf in $_plist; do
+				printf '%s/%s\n' "$_pkgdest" "$_pf"
+			done
+		fi
+	done
+}
+
+# ---- Option & command parsing ----
+
+CMD=""
+POS_ARGS=""
+
+# Allow options before or after the subcommand.
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-h|--help)
+		usage
+		exit 0
+		;;
+	-V|--version)
+		printf '%s %s\n' "$PROG" "$VERSION"
+		exit 0
+		;;
+	-C|--cache)
+		[ $# -ge 2 ] || die_usage "$1 requires an argument"
+		CACHE_OVERRIDE=$2
+		shift 2
+		;;
+	--cache=*)
+		CACHE_OVERRIDE=${1#--cache=}
+		shift
+		;;
+	-c|--config)
+		[ $# -ge 2 ] || die_usage "$1 requires an argument"
+		REPOC_CONF=$2
+		shift 2
+		;;
+	--config=*)
+		REPOC_CONF=${1#--config=}
+		shift
+		;;
+	-u|--url)
+		[ $# -ge 2 ] || die_usage "$1 requires an argument"
+		REPO_URL=$2
+		shift 2
+		;;
+	--url=*)
+		REPO_URL=${1#--url=}
+		shift
+		;;
+	-f|--force)
+		FORCE=1
+		shift
+		;;
+	-y|--noconfirm)
+		NOCONFIRM=1
+		shift
+		;;
+	--nocheck)
+		NOCHECK=1
+		shift
+		;;
+	--)
+		shift
+		while [ $# -gt 0 ]; do
+			if [ -z "$CMD" ]; then
+				CMD=$1
+			else
+				POS_ARGS="$POS_ARGS${POS_ARGS:+	}$1"
+			fi
+			shift
+		done
+		break
+		;;
+	-*)
+		die_usage "unknown option: $1"
+		;;
+	*)
+		if [ -z "$CMD" ]; then
+			CMD=$1
+		else
+			POS_ARGS="$POS_ARGS${POS_ARGS:+	}$1"
+		fi
+		shift
+		;;
+	esac
+done
+
+[ -n "$CMD" ] || {
+	usage >&2
+	exit 2
+}
+
+# Restore tab-delimited positional arguments safely.
+OLD_IFS=$IFS
+IFS='	'
+# shellcheck disable=SC2086
+set -- $POS_ARGS
+IFS=$OLD_IFS
+
+case "$CMD" in
+sync)
+	[ $# -eq 0 ] || die_usage "sync takes no arguments"
+	do_sync
+	;;
+list)
+	[ $# -eq 0 ] || die_usage "list takes no arguments"
+	do_list
+	;;
+search)
+	do_search "$@"
+	;;
+info)
+	do_info "$@"
+	;;
+build|install)
+	do_build_or_install "$@"
+	;;
+*)
+	die_usage "unknown command: $CMD"
+	;;
+esac
