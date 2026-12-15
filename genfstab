@@ -7,7 +7,7 @@
 set -eu
 
 PROG="genfstab"
-VERSION="0.1.0"
+VERSION="0.1.1"
 
 NL="
 "
@@ -138,7 +138,7 @@ is_pseudofs() {
 
 is_checkable_fs() {
 	case "$1" in
-	ext2|ext3|ext4|vfat|msdos|xfs|f2fs|jfs|reiserfs|minix)
+	ext2|ext3|ext4|kestrel|vfat|msdos|xfs|f2fs|jfs|reiserfs|minix)
 		return 0
 		;;
 	*)

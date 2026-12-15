@@ -7,7 +7,7 @@
 set -eu
 
 PROG="curvestrap"
-VERSION="0.1.0"
+VERSION="0.1.1"
 
 DEFAULT_MIRROR='https://huggingface.co/datasets/buhflipexplode/curve-bin/resolve/main/packages/$arch'
 
@@ -495,6 +495,12 @@ else
 		set -- base
 	fi
 
+	include_kfs=0
+	if repoc --config "$host_conf" --root "$newroot" -b "$db_dir" \
+		-Si kestrelfs >/dev/null 2>&1; then
+		include_kfs=1
+	fi
+
 	include_cis=0
 	if repoc --config "$host_conf" --root "$newroot" -b "$db_dir" \
 		-Si curve-install-scripts >/dev/null 2>&1; then
@@ -505,6 +511,9 @@ else
 	for _arg in "$@"; do
 		if [ "$_arg" = "base" ]; then
 			raw_pkgs="${raw_pkgs} ${BASE_CORE_PKGS}"
+			if [ "$include_kfs" -eq 1 ]; then
+				raw_pkgs="${raw_pkgs} kestrelfs"
+			fi
 			if [ "$include_cis" -eq 1 ]; then
 				raw_pkgs="${raw_pkgs} curve-install-scripts"
 			fi

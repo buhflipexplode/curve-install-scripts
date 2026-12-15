@@ -53,9 +53,9 @@ assert_not_contains() {
 
 for tool in curvestrap curve-chroot genfstab; do
 	out=$("$REPO_DIR/$tool" --version)
-	assert_contains "$out" "$tool 0.1.0" "$tool --version"
+	assert_contains "$out" "$tool 0.1.1" "$tool --version"
 	out=$("$REPO_DIR/$tool" -V)
-	assert_contains "$out" "$tool 0.1.0" "$tool -V"
+	assert_contains "$out" "$tool 0.1.1" "$tool -V"
 	out=$("$REPO_DIR/$tool" --help)
 	assert_contains "$out" "usage: $tool" "$tool --help"
 	out=$("$REPO_DIR/$tool" -h)
@@ -99,6 +99,8 @@ case "$dev:$tag" in
 /dev/vdb1:LABEL) printf 'EFI SYSTEM\n' ;;
 /dev/vdc1:UUID) printf 'dddddddd-eeee-ffff-0000-111111111111\n' ;;
 /dev/vdd1:UUID) ;; # intentionally empty to test fallback
+/dev/vde1:UUID) printf 'eeeeeeee-ffff-0000-1111-222222222222\n' ;;
+/dev/vde1:LABEL) printf 'curve-kfs\n' ;;
 esac
 EOF
 chmod 0755 "$MOCKBIN/blkid"
@@ -119,6 +121,7 @@ cat > "$MOUNTINFO" <<EOF
 36 30 0:6 / ${MOCK_ROOT}/tmp rw,nosuid,nodev - tmpfs tmpfs rw
 37 30 0:7 / ${MOCK_ROOT}/ovl rw - overlay overlay rw,lowerdir=/a,upperdir=/b,workdir=/c
 38 30 254:1 / ${MOCK_ROOT}extra rw,relatime - ext4 /dev/vda9 rw
+39 30 254:65 / ${MOCK_ROOT}/home rw,relatime - kestrel /dev/vde1 rw
 EOF
 
 SWAPS="$TMP/swaps"
@@ -138,6 +141,7 @@ assert_contains "$out" "UUID=11111111-2222-3333-4444-555555555555	/	ext4	rw,rela
 assert_contains "$out" "UUID=BBBB-CCCC	/boot	vfat	rw,relatime,fmask=0022,dmask=0022	0 2" "genfstab -U boot vfat passno 2"
 assert_contains "$out" "UUID=dddddddd-eeee-ffff-0000-111111111111	/data	btrfs	rw,relatime,space_cache=v2,subvol=/@data	0 0" "genfstab -U btrfs subvol passno 0 and subvolid stripped"
 assert_contains "$out" "/dev/vdd1	/my\040dir	ext4	rw,relatime	0 2" "genfstab -U fallback to dev and space-escaped mountpoint"
+assert_contains "$out" "UUID=eeeeeeee-ffff-0000-1111-222222222222	/home	kestrel	rw,relatime	0 2" "genfstab -U kestrel non-root passno 2"
 assert_contains "$out" "/var/cache	/srv/cache	none	defaults,bind	0 0" "genfstab -U bind mount"
 assert_contains "$out" "# /dev/vda2" "genfstab -U swap partition comment"
 assert_contains "$out" "UUID=66666666-7777-8888-9999-aaaaaaaaaaaa	none	swap	defaults	0 0" "genfstab -U swap partition entry"
@@ -150,6 +154,15 @@ assert_not_contains "$out" "/proc" "genfstab -p excludes proc"
 assert_not_contains "$out" "tmpfs" "genfstab -p excludes tmpfs"
 assert_not_contains "$out" "overlay" "genfstab -p excludes non-block overlay"
 assert_not_contains "$out" "/dev/vda9" "genfstab strictly matches root boundary"
+
+# KestrelFS root passno 1 test
+KFS_MOUNTINFO="$TMP/kfs-mountinfo"
+cat > "$KFS_MOUNTINFO" <<EOF
+30 20 254:65 / ${MOCK_ROOT} rw,relatime - kestrel /dev/vde1 rw
+EOF
+out_kfs=$(PATH="$MOCKBIN:$PATH" GENFSTAB_MOUNTINFO="$KFS_MOUNTINFO" GENFSTAB_SWAPS="$TMP/no-swaps" \
+	"$REPO_DIR/genfstab" -U "$MOCK_ROOT")
+assert_contains "$out_kfs" "UUID=eeeeeeee-ffff-0000-1111-222222222222	/	kestrel	rw,relatime	0 1" "genfstab -U kestrel root passno 1"
 
 # -L test (label with space encoding)
 out_l=$(PATH="$MOCKBIN:$PATH" GENFSTAB_MOUNTINFO="$MOUNTINFO" GENFSTAB_SWAPS="$SWAPS" \
@@ -201,9 +214,25 @@ cat > "$CS_MOCK/repoc" <<EOF
 #!/bin/sh
 printf '%s\n' "\$*" >> "$CS_LOG"
 for _a in "\$@"; do
+	if [ "\$_prev_si" = "1" ]; then
+		case "\$_a" in
+		curve-install-scripts)
+			[ "\${MOCK_HAS_CIS:-1}" = "1" ] && exit 0
+			exit 1
+			;;
+		kestrelfs)
+			[ "\${MOCK_HAS_KFS:-1}" = "1" ] && exit 0
+			exit 1
+			;;
+		*)
+			exit 0
+			;;
+		esac
+	fi
 	if [ "\$_a" = "-Si" ]; then
-		[ "\${MOCK_HAS_CIS:-1}" = "1" ] && exit 0
-		exit 1
+		_prev_si=1
+	else
+		_prev_si=0
 	fi
 done
 # Simulate filesystem package creating /etc/resolv.conf when installing filesystem
@@ -259,14 +288,14 @@ ROOT1="$TMP/root1"
 mkdir -p "$ROOT1"
 : > "$CS_LOG"
 : > "$CS_KEY_LOG"
-PATH="$CS_MOCK:$PATH" MOCK_HAS_CIS=1 "$REPO_DIR/curvestrap" -N -K -C "$CUSTOM_CONF" "$ROOT1" base linux
+PATH="$CS_MOCK:$PATH" MOCK_HAS_CIS=1 MOCK_HAS_KFS=1 "$REPO_DIR/curvestrap" -N -K -C "$CUSTOM_CONF" "$ROOT1" base linux
 
 repoc_calls=$(cat "$CS_LOG")
 key_calls=$(cat "$CS_KEY_LOG")
 assert_contains "$repoc_calls" "--root $ROOT1 -b $ROOT1/var/lib/repoc --cachedir $ROOT1/var/cache/repoc/pkg" "curvestrap passes --root, -b, and target cachedir"
 assert_contains "$repoc_calls" "-Sy" "curvestrap refreshes sync DB"
 assert_contains "$repoc_calls" "--noconfirm -S filesystem lovelibc" "curvestrap expands base with filesystem first"
-assert_contains "$repoc_calls" "curve-install-scripts linux" "curvestrap includes curve-install-scripts and extra pkgs"
+assert_contains "$repoc_calls" "kestrelfs curve-install-scripts linux" "curvestrap includes kestrelfs, curve-install-scripts, and extra pkgs"
 assert_contains "$key_calls" "--init -r $ROOT1" "curvestrap -K runs repoc-key --init"
 
 target_conf=$(cat "$ROOT1/etc/repoc.conf")
@@ -288,7 +317,7 @@ ROOT2="$TMP/root2"
 mkdir -p "$ROOT2"
 : > "$CS_LOG"
 : > "$CS_KEY_LOG"
-PATH="$CS_MOCK:$PATH" MOCK_HAS_CIS=0 "$REPO_DIR/curvestrap" -NGPcDi -C "$CUSTOM_CONF" "$ROOT2" base
+PATH="$CS_MOCK:$PATH" MOCK_HAS_CIS=0 MOCK_HAS_KFS=0 "$REPO_DIR/curvestrap" -NGPcDi -C "$CUSTOM_CONF" "$ROOT2" base
 
 repoc_calls2=$(cat "$CS_LOG")
 key_calls2=$(cat "$CS_KEY_LOG")
@@ -297,6 +326,7 @@ assert_contains "$repoc_calls2" "-dd -S filesystem" "curvestrap -D passes -dd an
 assert_not_contains "$repoc_calls2" "--noconfirm" "curvestrap -i omits --noconfirm"
 assert_not_contains "$repoc_calls2" "curve-install-scripts -S" "curvestrap omits curve-install-scripts if absent from sync DB"
 assert_not_contains "$repoc_calls2" "orsync curve-install-scripts" "curvestrap base omits curve-install-scripts when unavailable"
+assert_not_contains "$repoc_calls2" "orsync kestrelfs" "curvestrap base omits kestrelfs when unavailable"
 [ -z "$key_calls2" ] && pass "curvestrap -G skips repoc-key" || fail "curvestrap -G skips repoc-key"
 
 target_conf2=$(cat "$ROOT2/etc/repoc.conf")
