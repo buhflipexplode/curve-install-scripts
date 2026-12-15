@@ -1,0 +1,459 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (C) 2026 by buhflipexplode <buhflipexplode@proton.me>
+#
+# curve-chroot: enter a Curve Linux chroot with API filesystems and DNS setup.
+
+set -eu
+
+PROG="curve-chroot"
+VERSION="0.1.0"
+
+NL="
+"
+
+MOUNTS=""
+RESOLV_CREATED=""
+RESOLV_TARGET=""
+RESOLV_BACKUP=""
+
+warn() {
+	printf '%s: warning: %s\n' "$PROG" "$*" >&2
+}
+
+die() {
+	printf '%s: error: %s\n' "$PROG" "$*" >&2
+	exit 1
+}
+
+usage() {
+	cat <<EOF
+usage: $PROG [-NhV] [-u <user>[:<group>]] <chroot-dir> [<command> [<args>...]]
+
+Mount API filesystems and run <command> (default: /bin/sh) inside <chroot-dir>.
+
+Options:
+  -N                   Run inside an unprivileged user/mount/pid namespace
+  -u <user>[:<group>]  Switch to the specified user (and optional group)
+  -h, --help           Display this usage summary and exit
+  -V, --version        Display version information and exit
+EOF
+}
+
+record_mount() {
+	if [ -z "$MOUNTS" ]; then
+		MOUNTS=$1
+	else
+		MOUNTS="${1}${NL}${MOUNTS}"
+	fi
+}
+
+unmount_all() {
+	while [ -n "$MOUNTS" ]; do
+		case "$MOUNTS" in
+		*"$NL"*)
+			_mp=${MOUNTS%%"$NL"*}
+			MOUNTS=${MOUNTS#*"$NL"}
+			;;
+		*)
+			_mp=$MOUNTS
+			MOUNTS=""
+			;;
+		esac
+		[ -n "$_mp" ] || continue
+		umount "$_mp" 2>/dev/null || umount -l "$_mp" 2>/dev/null || true
+	done
+}
+
+cleanup() {
+	unmount_all
+	if [ -n "$RESOLV_BACKUP" ] && [ -e "$RESOLV_BACKUP" ]; then
+		mv -f "$RESOLV_BACKUP" "$RESOLV_TARGET" 2>/dev/null || true
+		RESOLV_BACKUP=""
+	elif [ -n "$RESOLV_CREATED" ]; then
+		rm -f "$RESOLV_CREATED" 2>/dev/null || true
+		RESOLV_CREATED=""
+	fi
+}
+
+trap 'cleanup' EXIT
+trap 'cleanup; trap - INT; kill -INT $$' INT
+trap 'cleanup; trap - TERM; kill -TERM $$' TERM
+
+host_efivars_mounted() {
+	[ -d /sys/firmware/efi/efivars ] || return 1
+	if [ -r /proc/self/mountinfo ]; then
+		while IFS= read -r _line; do
+			case "$_line" in
+			*" /sys/firmware/efi/efivars "*) return 0 ;;
+			esac
+		done < /proc/self/mountinfo
+	elif [ -r /proc/mounts ]; then
+		while IFS= read -r _line; do
+			case "$_line" in
+			*" /sys/firmware/efi/efivars "*) return 0 ;;
+			esac
+		done < /proc/mounts
+	fi
+	return 1
+}
+
+mount_api_fs() {
+	_pfx=$1
+	_unpriv=$2
+
+	mkdir -p "$_pfx/proc" "$_pfx/sys" "$_pfx/dev" "$_pfx/run" "$_pfx/tmp"
+
+	if mount -t proc -o nosuid,noexec,nodev proc "$_pfx/proc" 2>/dev/null; then
+		record_mount "$_pfx/proc"
+	elif [ "$_unpriv" -eq 0 ]; then
+		warn "cannot mount /proc inside chroot; continuing without API mounts"
+		return 0
+	fi
+
+	if mount -t sysfs -o nosuid,noexec,nodev sysfs "$_pfx/sys" 2>/dev/null; then
+		record_mount "$_pfx/sys"
+		if host_efivars_mounted && [ -d "$_pfx/sys/firmware/efi/efivars" ]; then
+			if mount -t efivarfs -o nosuid,noexec,nodev efivarfs \
+				"$_pfx/sys/firmware/efi/efivars" 2>/dev/null; then
+				record_mount "$_pfx/sys/firmware/efi/efivars"
+			fi
+		fi
+	elif [ "$_unpriv" -eq 0 ] && [ -n "$MOUNTS" ]; then
+		die "failed to mount sysfs on $_pfx/sys"
+	fi
+
+	if mount -o bind /dev "$_pfx/dev" 2>/dev/null; then
+		record_mount "$_pfx/dev"
+		[ -d "$_pfx/dev/pts" ] || mkdir -p "$_pfx/dev/pts" 2>/dev/null || true
+		if [ -d "$_pfx/dev/pts" ]; then
+			if mount -t devpts -o mode=0620,gid=5,nosuid,noexec devpts \
+				"$_pfx/dev/pts" 2>/dev/null || \
+			   mount -t devpts -o mode=0620,nosuid,noexec devpts \
+				"$_pfx/dev/pts" 2>/dev/null || \
+			   mount -t devpts -o nosuid,noexec devpts \
+				"$_pfx/dev/pts" 2>/dev/null; then
+				record_mount "$_pfx/dev/pts"
+			fi
+		fi
+		[ -d "$_pfx/dev/shm" ] || mkdir -p "$_pfx/dev/shm" 2>/dev/null || true
+		if [ -d "$_pfx/dev/shm" ]; then
+			if mount -t tmpfs -o mode=1777,nosuid,nodev shm \
+				"$_pfx/dev/shm" 2>/dev/null; then
+				record_mount "$_pfx/dev/shm"
+			fi
+		fi
+	elif [ "$_unpriv" -eq 0 ] && [ -n "$MOUNTS" ]; then
+		die "failed to bind-mount /dev on $_pfx/dev"
+	fi
+
+	if mount -t tmpfs -o mode=0755,nosuid,nodev run "$_pfx/run" 2>/dev/null; then
+		record_mount "$_pfx/run"
+	elif [ "$_unpriv" -eq 0 ] && [ -n "$MOUNTS" ]; then
+		die "failed to mount tmpfs on $_pfx/run"
+	fi
+
+	if mount -t tmpfs -o mode=1777,nosuid,nodev tmp "$_pfx/tmp" 2>/dev/null; then
+		record_mount "$_pfx/tmp"
+	elif [ "$_unpriv" -eq 0 ] && [ -n "$MOUNTS" ]; then
+		die "failed to mount tmpfs on $_pfx/tmp"
+	fi
+}
+
+setup_resolv() {
+	_pfx=$1
+	[ -r /etc/resolv.conf ] || return 0
+	mkdir -p "$_pfx/etc"
+	_target="$_pfx/etc/resolv.conf"
+
+	if [ ! -e "$_target" ] && [ ! -L "$_target" ]; then
+		: > "$_target"
+		chmod 0644 "$_target"
+		RESOLV_CREATED=$_target
+	fi
+
+	if [ -f "$_target" ] && [ ! -L "$_target" ]; then
+		if mount -o bind /etc/resolv.conf "$_target" 2>/dev/null; then
+			record_mount "$_target"
+			return 0
+		fi
+	fi
+
+	# Fallback when bind mounting /etc/resolv.conf is not permitted or target is a symlink.
+	if [ -n "$RESOLV_CREATED" ]; then
+		cp /etc/resolv.conf "$_target" 2>/dev/null || true
+		chmod 0644 "$_target" 2>/dev/null || true
+	elif [ -f "$_target" ] && [ ! -L "$_target" ]; then
+		_bak=$(mktemp "$_pfx/etc/.resolv.conf.curve-chroot.XXXXXX" 2>/dev/null || true)
+		if [ -n "$_bak" ]; then
+			cp -p "$_target" "$_bak"
+			RESOLV_TARGET=$_target
+			RESOLV_BACKUP=$_bak
+			cp /etc/resolv.conf "$_target" 2>/dev/null || true
+		fi
+	fi
+}
+
+opt_unshare=0
+opt_userspec=""
+
+# Handle -N re-exec before mutating positional arguments.
+if [ "${CURVE_CHROOT_UNSHARED:-0}" != "1" ]; then
+	_want_ns=0
+	_skip_next=0
+	for _a in "$@"; do
+		if [ "$_skip_next" -eq 1 ]; then
+			_skip_next=0
+			continue
+		fi
+		case "$_a" in
+		--) break ;;
+		--*) ;;
+		-u) _skip_next=1 ;;
+		-u*) ;;
+		-*N*) _want_ns=1; break ;;
+		-*) ;;
+		*) break ;;
+		esac
+	done
+	if [ "$_want_ns" -eq 1 ]; then
+		command -v unshare >/dev/null 2>&1 || die "unshare not found in PATH"
+		CURVE_CHROOT_UNSHARED=1
+		export CURVE_CHROOT_UNSHARED
+		exec unshare -r -m -p -f "$0" "$@"
+	fi
+fi
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--help)
+		usage
+		exit 0
+		;;
+	--version)
+		printf '%s %s\n' "$PROG" "$VERSION"
+		exit 0
+		;;
+	--)
+		shift
+		break
+		;;
+	-u)
+		[ $# -ge 2 ] || die "option -u requires an argument"
+		opt_userspec=$2
+		shift 2
+		;;
+	-u?*)
+		opt_userspec=${1#-u}
+		shift
+		;;
+	-[!-]*)
+		_cluster=${1#-}
+		shift
+		while [ -n "$_cluster" ]; do
+			_rest=${_cluster#?}
+			_ch=${_cluster%"$_rest"}
+			case "$_ch" in
+			N) opt_unshare=1 ;;
+			h) usage; exit 0 ;;
+			V) printf '%s %s\n' "$PROG" "$VERSION"; exit 0 ;;
+			u)
+				if [ -n "$_rest" ]; then
+					opt_userspec=$_rest
+					_rest=""
+				else
+					[ $# -ge 1 ] || die "option -u requires an argument"
+					opt_userspec=$1
+					shift
+				fi
+				;;
+			*) die "unknown option: -$_ch" ;;
+			esac
+			_cluster=$_rest
+		done
+		;;
+	--*)
+		die "unknown option: $1"
+		;;
+	*)
+		break
+		;;
+	esac
+done
+
+[ $# -ge 1 ] || die "missing chroot directory (try --help)"
+
+chroot_arg=$1
+shift
+
+[ -e "$chroot_arg" ] || die "chroot directory does not exist: $chroot_arg"
+[ -d "$chroot_arg" ] || die "not a directory: $chroot_arg"
+
+chroot_dir=$(cd -- "$chroot_arg" && pwd -P) || die "cannot access chroot directory: $chroot_arg"
+if [ "$chroot_dir" = "/" ]; then
+	root_pfx=""
+else
+	root_pfx=$chroot_dir
+fi
+
+CHROOT_BIN=$(command -v chroot 2>/dev/null || true)
+[ -n "$CHROOT_BIN" ] || die "chroot not found in PATH"
+
+mount_api_fs "$root_pfx" "$opt_unshare"
+setup_resolv "$root_pfx"
+
+if [ $# -eq 0 ]; then
+	set -- /bin/sh
+fi
+
+CHROOT_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+rc=0
+if [ -z "$opt_userspec" ]; then
+	PATH="$CHROOT_PATH" "$CHROOT_BIN" "$chroot_dir" "$@" || rc=$?
+else
+	# Helper executed inside the chroot to switch user[:group] cleanly via chpst or su.
+	_user_helper='
+set -eu
+spec=$1
+shift
+case "$spec" in
+*:*)
+	u=${spec%%:*}
+	g=${spec#*:}
+	;;
+*)
+	u=$spec
+	g=""
+	;;
+esac
+[ -n "$u" ] || u=0
+
+is_num() {
+	case "$1" in
+	""|*[!0-9]*) return 1 ;;
+	*) return 0 ;;
+	esac
+}
+
+lookup_uid() {
+	_name=$1
+	FOUND_UID=""
+	if [ -r /etc/passwd ]; then
+		while IFS=: read -r _pn _pp _pu _pg _rest; do
+			if [ "$_pn" = "$_name" ]; then
+				FOUND_UID=$_pu
+				return 0
+			fi
+		done < /etc/passwd
+	fi
+	return 1
+}
+
+lookup_primary_gid() {
+	_uid=$1
+	FOUND_GID=$_uid
+	if [ -r /etc/passwd ]; then
+		while IFS=: read -r _pn _pp _pu _pg _rest; do
+			if [ "$_pu" = "$_uid" ]; then
+				FOUND_GID=$_pg
+				return 0
+			fi
+		done < /etc/passwd
+	fi
+}
+
+lookup_username() {
+	_uid=$1
+	FOUND_USER=""
+	if [ -r /etc/passwd ]; then
+		while IFS=: read -r _pn _pp _pu _pg _rest; do
+			if [ "$_pu" = "$_uid" ]; then
+				FOUND_USER=$_pn
+				return 0
+			fi
+		done < /etc/passwd
+	fi
+	return 1
+}
+
+lookup_gid() {
+	_gname=$1
+	FOUND_GID=""
+	if [ -r /etc/group ]; then
+		while IFS=: read -r _gn _gp _gg _rest; do
+			if [ "$_gn" = "$_gname" ]; then
+				FOUND_GID=$_gg
+				return 0
+			fi
+		done < /etc/group
+	fi
+	return 1
+}
+
+if command -v chpst >/dev/null 2>&1; then
+	if is_num "$u"; then
+		if [ -z "$g" ]; then
+			lookup_primary_gid "$u"
+			g=$FOUND_GID
+		elif ! is_num "$g"; then
+			if ! lookup_gid "$g"; then
+				echo "curve-chroot: error: unknown group: $g" >&2
+				exit 1
+			fi
+			g=$FOUND_GID
+		fi
+		exec chpst -u ":${u}:${g}" "$@"
+	elif [ -z "$g" ]; then
+		exec chpst -u "$u" "$@"
+	elif is_num "$g"; then
+		if ! lookup_uid "$u"; then
+			echo "curve-chroot: error: unknown user: $u" >&2
+			exit 1
+		fi
+		exec chpst -u ":${FOUND_UID}:${g}" "$@"
+	else
+		exec chpst -u "${u}:${g}" "$@"
+	fi
+elif command -v su >/dev/null 2>&1; then
+	if [ -n "$g" ]; then
+		echo "curve-chroot: error: group override requires chpst inside chroot" >&2
+		exit 1
+	fi
+	if is_num "$u"; then
+		if ! lookup_username "$u"; then
+			echo "curve-chroot: error: unknown uid: $u" >&2
+			exit 1
+		fi
+		u=$FOUND_USER
+	fi
+	_cmd=""
+	for _arg in "$@"; do
+		_q=""
+		_s=$_arg
+		while :; do
+			case "$_s" in
+			*"'\''"*)
+				_pre=${_s%%"'\''"*}
+				_q="${_q}${_pre}'\''\\'\'''\''"
+				_s=${_s#*"'\''"}
+				;;
+			*)
+				_q="${_q}${_s}"
+				break
+				;;
+			esac
+		done
+		_cmd="${_cmd} '\''${_q}'\''"
+	done
+	exec su -s /bin/sh -c "exec${_cmd}" "$u"
+else
+	echo "curve-chroot: error: neither chpst nor su available inside chroot" >&2
+	exit 1
+fi
+'
+	PATH="$CHROOT_PATH" "$CHROOT_BIN" "$chroot_dir" /bin/sh -c "$_user_helper" \
+		curve-chroot-user "$opt_userspec" "$@" || rc=$?
+fi
+
+exit "$rc"

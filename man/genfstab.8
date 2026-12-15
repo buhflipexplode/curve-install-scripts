@@ -1,0 +1,140 @@
+.\" SPDX-License-Identifier: 0BSD
+.\" Copyright (C) 2026 by buhflipexplode <buhflipexplode@proton.me>
+.Dd December 15, 2026
+.Dt GENFSTAB 8
+.Os
+.Sh NAME
+.Nm genfstab
+.Nd generate fstab output from active mounts and swaps
+.Sh SYNOPSIS
+.Nm
+.Op Fl LPpUhV
+.Op Fl f Ar filter
+.Op Fl t Ar tag
+.Ar root
+.Sh DESCRIPTION
+The
+.Nm
+utility inspects active mounts beneath
+.Ar root
+and active swap devices or swap files, printing
+.Xr fstab 5
+entries to standard output.
+.Pp
+Mount entries are read from
+.Pa /proc/self/mountinfo
+and swap entries from
+.Pa /proc/swaps .
+Linux octal escapes
+.Pq Sq \e040 , Sq \e011 , Sq \e012 , and Sq \e134
+are decoded before matching against
+.Ar root
+and re-encoded for
+.Xr fstab 5
+output.
+Mounts at
+.Ar root
+are mapped to
+.Pa / ,
+and nested mounts beneath
+.Ar root
+have the
+.Ar root
+prefix stripped.
+.Pp
+Bind mounts (identified by a non-root mount subtree in
+.Pa mountinfo ,
+excluding btrfs subvolume mounts) are emitted with filesystem type
+.Cm none
+and options
+.Cm defaults,bind .
+Volatile kernel superblock options such as
+.Cm seclabel
+and
+.Cm subvolid
+are stripped.
+The dump frequency field is set to
+.Cm 0 ,
+and the fsck pass number is set to
+.Cm 1
+for
+.Pa /
+on checkable block filesystems,
+.Cm 2
+for other checkable block filesystems, and
+.Cm 0
+for btrfs, swap, bind, tmpfs, and pseudofilesystems.
+.Pp
+The options are as follows:
+.Bl -tag -width Ds
+.It Fl f Ar filter
+Limit emitted mount points to
+.Ar filter
+and paths beneath it.
+.It Fl h , Fl -help
+Display a usage summary and exit.
+.It Fl L
+Identify block devices by filesystem label.
+Equivalent to
+.Fl t Cm LABEL .
+.It Fl P
+Include pseudofilesystems in the output.
+.It Fl p
+Exclude pseudofilesystems from the output.
+This is the default behavior.
+.It Fl t Ar tag
+Identify block devices by
+.Ar tag ,
+which must be one of
+.Cm UUID ,
+.Cm LABEL ,
+.Cm PARTUUID ,
+or
+.Cm PARTLABEL .
+When a tag resolves, a comment line of the form
+.Ql # <device>
+is printed above the entry.
+If a tag cannot be resolved for a device, the device path is emitted instead.
+.It Fl U
+Identify block devices by filesystem UUID.
+Equivalent to
+.Fl t Cm UUID .
+.It Fl V , Fl -version
+Display version information and exit.
+.El
+.Sh ENVIRONMENT
+.Bl -tag -width Ds
+.It Ev GENFSTAB_MOUNTINFO
+Path to an alternate
+.Pa mountinfo
+file to read instead of
+.Pa /proc/self/mountinfo .
+.It Ev GENFSTAB_SWAPS
+Path to an alternate
+.Pa swaps
+file to read instead of
+.Pa /proc/swaps .
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /proc/self/mountinfo
+Active mount table read by default.
+.It Pa /proc/swaps
+Active swap table read by default.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+Generate a UUID-tagged
+.Pa /etc/fstab
+for a new installation mounted at
+.Pa /mnt :
+.Pp
+.Dl # genfstab -U /mnt >> /mnt/etc/fstab
+.Sh SEE ALSO
+.Xr fstab 5 ,
+.Xr blkid 8 ,
+.Xr curve-chroot 8 ,
+.Xr curvestrap 8
+.Sh AUTHORS
+.An buhflipexplode Aq Mt buhflipexplode@proton.me

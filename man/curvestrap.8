@@ -1,0 +1,153 @@
+.\" SPDX-License-Identifier: 0BSD
+.\" Copyright (C) 2026 by buhflipexplode <buhflipexplode@proton.me>
+.Dd December 15, 2026
+.Dt CURVESTRAP 8
+.Os
+.Sh NAME
+.Nm curvestrap
+.Nd bootstrap a Curve Linux root filesystem
+.Sh SYNOPSIS
+.Nm
+.Op Fl cDGiKMNPUhV
+.Op Fl C Ar config
+.Ar newroot
+.Op Ar pkg | base ...
+.Sh DESCRIPTION
+The
+.Nm
+utility prepares a target directory
+.Ar newroot
+and installs Curve Linux packages into it with
+.Xr repoc 8 .
+.Pp
+Before invoking
+.Xr repoc 8 ,
+.Nm
+creates the initial target directory hierarchy
+.Pq Pa dev , Pa proc , Pa sys , Pa run , Pa tmp , Pa root , Pa var/lib/repoc , Pa var/cache/repoc/pkg , Pa var/log , and Pa etc/repoc.d/keyrings ,
+mounts kernel API filesystems inside
+.Ar newroot
+when permitted, and configures the target trust store under
+.Pa etc/repoc.d/keyrings .
+All mounted filesystems are unmounted in reverse order on exit or signal
+termination.
+.Pp
+When no package arguments are supplied, or when the pseudo-target
+.Cm base
+is specified,
+.Nm
+expands
+.Cm base
+to the Curve Linux core userland package set, placing
+.Cm filesystem
+first and removing duplicate package names.
+.Pp
+The options are as follows:
+.Bl -tag -width Ds
+.It Fl c
+Use the host package cache at
+.Pa /var/cache/repoc/pkg
+instead of the cache inside
+.Ar newroot .
+.It Fl C Ar config
+Read host repository settings from
+.Ar config
+instead of
+.Pa /etc/repoc.conf .
+.It Fl D
+Pass
+.Fl dd
+to
+.Xr repoc 8
+to skip dependency verification.
+.It Fl G
+Do not copy or initialize the keyring in
+.Ar newroot Ns Pa /etc/repoc.d/keyrings .
+.It Fl h , Fl -help
+Display a usage summary and exit.
+.It Fl i
+Run interactively by omitting
+.Fl -noconfirm
+when invoking
+.Xr repoc 8 .
+.It Fl K
+Initialize a fresh trust store in
+.Ar newroot Ns Pa /etc/repoc.d/keyrings
+via
+.Xr repoc-key 8 ,
+populating it from
+.Pa /usr/share/repoc/keyrings
+when available.
+.It Fl M
+Do not write or copy
+.Ar newroot Ns Pa /etc/repoc.conf .
+.It Fl N
+Operate in unprivileged or namespace mode.
+When invoked as a non-root user and
+.Xr unshare 1
+is available,
+.Nm
+re-executes itself in a new user, mount, and PID namespace.
+Restricted API filesystem mounts are skipped without error.
+.It Fl P
+Copy the active host
+.Xr repoc 8
+configuration file verbatim to
+.Ar newroot Ns Pa /etc/repoc.conf .
+By default,
+.Nm
+writes a clean standalone Curve Linux
+.Pa /etc/repoc.conf
+pointing the
+.Cm core
+repository at the upstream package mirror so temporary or live-media paths
+are not leaked into the installed system.
+.It Fl U
+Install local
+.Pa .pkg.tar.zst
+package archives directly using
+.Xr repoc 8
+.Fl U
+instead of syncing from remote repositories.
+.It Fl V , Fl -version
+Display version information and exit.
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /etc/repoc.conf
+Default host configuration file read when
+.Fl C
+is not specified.
+.It Pa /etc/repoc.d/keyrings
+Host trust store directory copied into
+.Ar newroot
+by default.
+.It Pa /usr/share/repoc/keyrings
+Distribution keyring directory used by
+.Fl K
+or when the host trust store is empty.
+.It Pa /etc/resolv.conf
+Copied into
+.Ar newroot Ns Pa /etc/resolv.conf
+after package installation if the host file is non-empty and the target lacks
+one.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+Bootstrap a bootable system with the kernel and Limine bootloader into
+.Pa /mnt :
+.Pp
+.Dl # curvestrap -K /mnt base linux limine
+.Pp
+Bootstrap into a directory inside an unprivileged container using a custom
+configuration file:
+.Pp
+.Dl $ curvestrap -N -K -C /tmp/repoc.conf /tmp/newroot base
+.Sh SEE ALSO
+.Xr curve-chroot 8 ,
+.Xr genfstab 8 ,
+.Xr repoc 8 ,
+.Xr repoc-key 8
+.Sh AUTHORS
+.An buhflipexplode Aq Mt buhflipexplode@proton.me

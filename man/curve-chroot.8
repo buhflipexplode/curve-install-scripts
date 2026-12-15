@@ -1,0 +1,93 @@
+.\" SPDX-License-Identifier: 0BSD
+.\" Copyright (C) 2026 by buhflipexplode <buhflipexplode@proton.me>
+.Dd December 15, 2026
+.Dt CURVE-CHROOT 8
+.Os
+.Sh NAME
+.Nm curve-chroot
+.Nd run a command in a Curve Linux chroot environment
+.Sh SYNOPSIS
+.Nm
+.Op Fl NhV
+.Op Fl u Ar user Ns Op : Ns Ar group
+.Ar chroot-dir
+.Op Ar command Op Ar arg ...
+.Sh DESCRIPTION
+The
+.Nm
+utility mounts kernel API filesystems
+.Pq Pa /proc , Pa /sys , Pa /sys/firmware/efi/efivars , Pa /dev , Pa /dev/pts , Pa /dev/shm , Pa /run , and Pa /tmp
+inside
+.Ar chroot-dir ,
+makes host DNS resolver settings available at
+.Ar chroot-dir Ns Pa /etc/resolv.conf ,
+and runs
+.Ar command
+inside the chroot.
+If no
+.Ar command
+is given,
+.Pa /bin/sh
+is executed.
+.Pp
+When the command exits or
+.Nm
+receives
+.Dv SIGINT
+or
+.Dv SIGTERM ,
+all mounts are unmounted in strict reverse order and any temporary
+.Pa /etc/resolv.conf
+changes are restored.
+.Pp
+The options are as follows:
+.Bl -tag -width Ds
+.It Fl h , Fl -help
+Display a usage summary and exit.
+.It Fl N
+Enter an unprivileged user, mount, and PID namespace via
+.Xr unshare 1
+before setting up the chroot environment.
+Restricted API filesystem mounts are skipped gracefully.
+.It Fl u Ar user Ns Op : Ns Ar group
+Execute
+.Ar command
+inside the chroot as the specified
+.Ar user
+and optional
+.Ar group
+(either names or numeric IDs).
+.It Fl V , Fl -version
+Display version information and exit.
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /etc/resolv.conf
+Bind-mounted or temporarily copied into
+.Ar chroot-dir Ns Pa /etc/resolv.conf
+for the duration of the chroot session.
+.El
+.Sh EXIT STATUS
+The exit status of
+.Ar command
+is returned, or a non-zero value if setup fails.
+.Sh EXAMPLES
+Open an interactive shell inside
+.Pa /mnt :
+.Pp
+.Dl # curve-chroot /mnt
+.Pp
+Run a verification command inside
+.Pa /mnt
+as the
+.Cm nobody
+user:
+.Pp
+.Dl # curve-chroot -u nobody /mnt id
+.Sh SEE ALSO
+.Xr chroot 1 ,
+.Xr unshare 1 ,
+.Xr curvestrap 8 ,
+.Xr genfstab 8
+.Sh AUTHORS
+.An buhflipexplode Aq Mt buhflipexplode@proton.me

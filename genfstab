@@ -1,0 +1,667 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (C) 2026 by buhflipexplode <buhflipexplode@proton.me>
+#
+# genfstab: generate fstab entries for mounted filesystems and active swaps.
+
+set -eu
+
+PROG="genfstab"
+VERSION="0.1.0"
+
+NL="
+"
+TAB="	"
+
+die() {
+	printf '%s: error: %s\n' "$PROG" "$*" >&2
+	exit 1
+}
+
+usage() {
+	cat <<EOF
+usage: $PROG [-LPpUhV] [-f <filter>] [-t <tag>] <root>
+
+Generate fstab entries from mounted filesystems beneath <root> and active swaps.
+
+Options:
+  -f <filter>    Restrict output to mount points at or beneath <filter>
+  -L             Use filesystem labels as source identifiers (alias for -t LABEL)
+  -P             Include pseudofilesystems
+  -p             Exclude pseudofilesystems (default)
+  -t <tag>       Identify block devices by tag (UUID, LABEL, PARTUUID, PARTLABEL)
+  -U             Use filesystem UUIDs as source identifiers (alias for -t UUID)
+  -h, --help     Display this usage summary and exit
+  -V, --version  Display version information and exit
+EOF
+}
+
+if command -v blkid >/dev/null 2>&1; then
+	BLKID="blkid"
+elif [ -x /usr/sbin/blkid ]; then
+	BLKID="/usr/sbin/blkid"
+elif [ -x /sbin/blkid ]; then
+	BLKID="/sbin/blkid"
+else
+	BLKID=""
+fi
+
+# Decode Linux mountinfo/swaps octal escapes (\040, \011, \012, \134).
+decode_octal() {
+	_s=$1
+	_out=""
+	while :; do
+		case "$_s" in
+		*\\040*|*\\011*|*\\012*|*\\134*)
+			;;
+		*)
+			_out="${_out}${_s}"
+			break
+			;;
+		esac
+		_pre=${_s%%\\*}
+		_out="${_out}${_pre}"
+		_rest=${_s#*\\}
+		case "$_rest" in
+		040*) _out="${_out} "; _s=${_rest#040} ;;
+		011*) _out="${_out}${TAB}"; _s=${_rest#011} ;;
+		012*) _out="${_out}${NL}"; _s=${_rest#012} ;;
+		134*) _out="${_out}\\"; _s=${_rest#134} ;;
+		*)    _out="${_out}\\"; _s=$_rest ;;
+		esac
+	done
+	DECODED=$_out
+}
+
+# Encode whitespace and backslash for fstab(5) fields.
+encode_fstab() {
+	_s=$1
+	_out=""
+	while :; do
+		case "$_s" in
+		*\\*|*" "*|*"$TAB"*|*"$NL"*)
+			;;
+		*)
+			_out="${_out}${_s}"
+			break
+			;;
+		esac
+		_c=${_s%"${_s#?}"}
+		_s=${_s#?}
+		case "$_c" in
+		\\) _out="${_out}\\134" ;;
+		" ") _out="${_out}\\040" ;;
+		"$TAB") _out="${_out}\\011" ;;
+		"$NL") _out="${_out}\\012" ;;
+		*) _out="${_out}${_c}" ;;
+		esac
+	done
+	ENCODED=$_out
+}
+
+normalize_path() {
+	_p=$1
+	while :; do
+		case "$_p" in
+		/) break ;;
+		*/) _p=${_p%/} ;;
+		*) break ;;
+		esac
+	done
+	[ -n "$_p" ] || _p="/"
+	NORM_PATH=$_p
+}
+
+is_pseudofs() {
+	_fs=$1
+	_src=$2
+	case "$_fs" in
+	proc|sysfs|devtmpfs|devpts|tmpfs|ramfs|cgroup|cgroup2|securityfs|\
+	pstore|efivarfs|mqueue|hugetlbfs|debugfs|tracefs|configfs|fusectl|\
+	autofs|binfmt_misc|rpc_pipefs|nsfs|bpf|selinuxfs|pipefs|sockfs)
+		return 0
+		;;
+	overlay)
+		case "$_src" in
+		/dev/*)
+			[ -b "$_src" ] && return 1
+			return 0
+			;;
+		*)
+			return 0
+			;;
+		esac
+		;;
+	esac
+	return 1
+}
+
+is_checkable_fs() {
+	case "$1" in
+	ext2|ext3|ext4|vfat|msdos|xfs|f2fs|jfs|reiserfs|minix)
+		return 0
+		;;
+	*)
+		return 1
+		;;
+	esac
+}
+
+# Strip root prefix from decoded path; sets TARGET_PATH and returns 0 if under root.
+strip_root() {
+	_path=$1
+	if [ "$ROOT_DIR" = "/" ]; then
+		TARGET_PATH=$_path
+		return 0
+	fi
+	if [ "$_path" = "$ROOT_DIR" ]; then
+		TARGET_PATH="/"
+		return 0
+	fi
+	case "$_path" in
+	"$ROOT_DIR"/*)
+		TARGET_PATH=${_path#"$ROOT_DIR"}
+		return 0
+		;;
+	*)
+		return 1
+		;;
+	esac
+}
+
+matches_filter() {
+	_tgt=$1
+	[ -n "$FILTER_PATH" ] || return 0
+	[ "$FILTER_PATH" = "/" ] && return 0
+	if [ "$_tgt" = "$FILTER_PATH" ]; then
+		return 0
+	fi
+	case "$_tgt" in
+	"$FILTER_PATH"/*) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+# Resolve a block device to TAG=VALUE if requested; sets SPEC and TAG_COMMENT.
+resolve_tag() {
+	_dev=$1
+	SPEC=$_dev
+	TAG_COMMENT=""
+	[ -n "$TAG_TYPE" ] || return 0
+	case "$_dev" in
+	/dev/*) ;;
+	*) return 0 ;;
+	esac
+
+	_val=""
+	case "$TAG_TYPE" in
+	UUID|LABEL)
+		if [ -n "$BLKID" ]; then
+			_val=$("$BLKID" -s "$TAG_TYPE" -o value "$_dev" 2>/dev/null | sed -n '1p' || true)
+		fi
+		;;
+	PARTUUID|PARTLABEL)
+		_dev_real=$(readlink -f "$_dev" 2>/dev/null || printf '%s' "$_dev")
+		if [ "$TAG_TYPE" = "PARTUUID" ]; then
+			_bydir="/dev/disk/by-partuuid"
+			_uevent_key="PARTUUID"
+		else
+			_bydir="/dev/disk/by-partlabel"
+			_uevent_key="PARTNAME"
+		fi
+		if [ -d "$_bydir" ]; then
+			for _link in "$_bydir"/*; do
+				[ -L "$_link" ] || continue
+				_lt=$(readlink -f "$_link" 2>/dev/null || true)
+				if [ "$_lt" = "$_dev_real" ]; then
+					_val=${_link##*/}
+					break
+				fi
+			done
+		fi
+		if [ -z "$_val" ] && [ -n "$BLKID" ]; then
+			_val=$("$BLKID" -s "$TAG_TYPE" -o value "$_dev" 2>/dev/null | sed -n '1p' || true)
+		fi
+		if [ -z "$_val" ]; then
+			_kname=${_dev_real##*/}
+			if [ -r "/sys/class/block/$_kname/uevent" ]; then
+				while IFS= read -r _ul; do
+					case "$_ul" in
+					"${_uevent_key}="*)
+						_val=${_ul#*=}
+						break
+						;;
+					esac
+				done < "/sys/class/block/$_kname/uevent"
+			fi
+		fi
+		;;
+	esac
+
+	if [ -n "$_val" ]; then
+		encode_fstab "$_val"
+		SPEC="${TAG_TYPE}=${ENCODED}"
+		TAG_COMMENT="# ${_dev}"
+	fi
+}
+
+# Clean and merge VFS and superblock mount options; sets CLEAN_OPTS.
+clean_options() {
+	_vfs=$1
+	_sb=$2
+	_has_ro=0
+	_seen=","
+	_res=""
+
+	_old_ifs=$IFS
+	IFS=","
+	set -f
+	for _o in $_vfs; do
+		[ -n "$_o" ] || continue
+		[ "$_o" = "ro" ] && _has_ro=1
+	done
+	for _o in $_vfs $_sb; do
+		[ -n "$_o" ] || continue
+		case "$_o" in
+		seclabel|subvolid=*|fd=*|pgrp=*|minproto=*|maxproto=*|pipe_ino=*)
+			continue
+			;;
+		rw)
+			[ "$_has_ro" -eq 1 ] && continue
+			;;
+		esac
+		case "$_seen" in
+		*",$_o,"*) continue ;;
+		esac
+		_seen="${_seen}${_o},"
+		if [ -z "$_res" ]; then
+			_res=$_o
+		else
+			_res="${_res},${_o}"
+		fi
+	done
+	set +f
+	IFS=$_old_ifs
+
+	if [ -z "$_res" ]; then
+		_res="defaults"
+	fi
+	CLEAN_OPTS=$_res
+}
+
+# Extract btrfs subvol= value if present; sets BTRFS_SUBVOL.
+extract_btrfs_subvol() {
+	_opts=$1
+	BTRFS_SUBVOL=""
+	_old_ifs=$IFS
+	IFS=","
+	set -f
+	for _o in $_opts; do
+		case "$_o" in
+		subvol=*)
+			BTRFS_SUBVOL=${_o#subvol=}
+			break
+			;;
+		esac
+	done
+	set +f
+	IFS=$_old_ifs
+}
+
+# Map maj:min -> target base mountpoint (for resolving bind mounts).
+BASE_MAP=""
+
+record_base_mount() {
+	_mm=$1
+	_tgt=$2
+	case "$BASE_MAP" in
+	*"${NL}${_mm}${TAB}"*) return 0 ;;
+	esac
+	BASE_MAP="${BASE_MAP}${NL}${_mm}${TAB}${_tgt}"
+}
+
+lookup_base_mount() {
+	_mm=$1
+	BASE_TGT=""
+	_rem=$BASE_MAP
+	while [ -n "$_rem" ]; do
+		case "$_rem" in
+		*"$NL"*)
+			_ent=${_rem%%"$NL"*}
+			_rem=${_rem#*"$NL"}
+			;;
+		*)
+			_ent=$_rem
+			_rem=""
+			;;
+		esac
+		[ -n "$_ent" ] || continue
+		case "$_ent" in
+		"${_mm}${TAB}"*)
+			BASE_TGT=${_ent#*"$TAB"}
+			return 0
+			;;
+		esac
+	done
+	return 1
+}
+
+index_mountinfo_line() {
+	set -f
+	# shellcheck disable=SC2086
+	set -- $1
+	set +f
+	[ $# -ge 9 ] || return 0
+	_mm=$3
+	_mroot=$4
+	_mp_raw=$5
+	[ "$_mroot" = "/" ] || return 0
+	decode_octal "$_mp_raw"
+	_mp=$DECODED
+	if strip_root "$_mp"; then
+		record_base_mount "$_mm" "$TARGET_PATH"
+	fi
+}
+
+EMITTED_LINES=""
+
+emit_entry() {
+	_comment=$1
+	_line=$2
+	case "$EMITTED_LINES" in
+	*"${NL}${_line}${NL}"*) return 0 ;;
+	esac
+	EMITTED_LINES="${EMITTED_LINES}${NL}${_line}${NL}"
+	if [ -n "$_comment" ]; then
+		printf '%s\n' "$_comment"
+	fi
+	printf '%s\n\n' "$_line"
+}
+
+process_mountinfo_line() {
+	set -f
+	# shellcheck disable=SC2086
+	set -- $1
+	set +f
+	[ $# -ge 9 ] || return 0
+	_mm=$3
+	_mroot_raw=$4
+	_mp_raw=$5
+	_vfs_opts=$6
+	shift 6
+	while [ $# -gt 0 ] && [ "$1" != "-" ]; do
+		shift
+	done
+	[ $# -ge 3 ] || return 0
+	_fstype=$2
+	_src_raw=$3
+	_sb_opts=${4:-}
+
+	decode_octal "$_mp_raw"
+	_mp=$DECODED
+	strip_root "$_mp" || return 0
+	_tgt=$TARGET_PATH
+	matches_filter "$_tgt" || return 0
+
+	decode_octal "$_src_raw"
+	_src=$DECODED
+
+	if [ "$INCLUDE_PSEUDO" -eq 0 ] && is_pseudofs "$_fstype" "$_src"; then
+		return 0
+	fi
+
+	decode_octal "$_mroot_raw"
+	_mroot=$DECODED
+
+	# Detect bind mounts: mountinfo root != "/", excluding btrfs subvolume mounts.
+	_is_bind=0
+	if [ "$_mroot" != "/" ]; then
+		_is_bind=1
+		if [ "$_fstype" = "btrfs" ]; then
+			extract_btrfs_subvol "$_sb_opts"
+			if [ -n "$BTRFS_SUBVOL" ]; then
+				_sv=$BTRFS_SUBVOL
+				case "$_sv" in
+				/*) ;;
+				*) _sv="/$_sv" ;;
+				esac
+				if [ "$_sv" = "$_mroot" ]; then
+					_is_bind=0
+				fi
+			fi
+		fi
+	fi
+
+	if [ "$_is_bind" -eq 1 ]; then
+		if lookup_base_mount "$_mm"; then
+			if [ "$BASE_TGT" = "/" ]; then
+				_bsrc=$_mroot
+			else
+				_bsrc="${BASE_TGT}${_mroot}"
+			fi
+		else
+			_bsrc=$_mroot
+		fi
+		encode_fstab "$_bsrc"
+		_esrc=$ENCODED
+		encode_fstab "$_tgt"
+		_etgt=$ENCODED
+		emit_entry "" "${_esrc}${TAB}${_etgt}${TAB}none${TAB}defaults,bind${TAB}0 0"
+		return 0
+	fi
+
+	clean_options "$_vfs_opts" "$_sb_opts"
+	_opts=$CLEAN_OPTS
+
+	if is_pseudofs "$_fstype" "$_src"; then
+		encode_fstab "$_src"
+		_spec=$ENCODED
+		_comment=""
+		_passno=0
+	else
+		resolve_tag "$_src"
+		if [ -z "$TAG_COMMENT" ]; then
+			encode_fstab "$SPEC"
+			_spec=$ENCODED
+		else
+			_spec=$SPEC
+		fi
+		_comment=$TAG_COMMENT
+		if [ "$_fstype" = "btrfs" ]; then
+			_passno=0
+		elif is_checkable_fs "$_fstype"; then
+			if [ "$_tgt" = "/" ]; then
+				_passno=1
+			else
+				_passno=2
+			fi
+		else
+			_passno=0
+		fi
+	fi
+
+	encode_fstab "$_tgt"
+	_etgt=$ENCODED
+	emit_entry "$_comment" "${_spec}${TAB}${_etgt}${TAB}${_fstype}${TAB}${_opts}${TAB}0 ${_passno}"
+}
+
+process_swap_line() {
+	set -f
+	# shellcheck disable=SC2086
+	set -- $1
+	set +f
+	[ $# -ge 2 ] || return 0
+	_sraw=$1
+	_stype=$2
+	[ "$_sraw" != "Filename" ] || return 0
+	case "$1 ${3:-}" in
+	*"(deleted)"*) return 0 ;;
+	esac
+
+	decode_octal "$_sraw"
+	_spath=$DECODED
+
+	case "$_stype" in
+	partition)
+		if [ -n "$FILTER_PATH" ] && [ "$FILTER_PATH" != "/" ]; then
+			return 0
+		fi
+		resolve_tag "$_spath"
+		if [ -z "$TAG_COMMENT" ]; then
+			encode_fstab "$SPEC"
+			_spec=$ENCODED
+		else
+			_spec=$SPEC
+		fi
+		emit_entry "$TAG_COMMENT" "${_spec}${TAB}none${TAB}swap${TAB}defaults${TAB}0 0"
+		;;
+	file)
+		strip_root "$_spath" || return 0
+		_stgt=$TARGET_PATH
+		matches_filter "$_stgt" || return 0
+		encode_fstab "$_stgt"
+		emit_entry "" "${ENCODED}${TAB}none${TAB}swap${TAB}defaults${TAB}0 0"
+		;;
+	esac
+}
+
+INCLUDE_PSEUDO=0
+TAG_TYPE=""
+FILTER_ARG=""
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--help)
+		usage
+		exit 0
+		;;
+	--version)
+		printf '%s %s\n' "$PROG" "$VERSION"
+		exit 0
+		;;
+	--)
+		shift
+		break
+		;;
+	-f)
+		[ $# -ge 2 ] || die "option -f requires an argument"
+		FILTER_ARG=$2
+		shift 2
+		;;
+	-f?*)
+		FILTER_ARG=${1#-f}
+		shift
+		;;
+	-t)
+		[ $# -ge 2 ] || die "option -t requires an argument"
+		TAG_TYPE=$2
+		shift 2
+		;;
+	-t?*)
+		TAG_TYPE=${1#-t}
+		shift
+		;;
+	-[!-]*)
+		_cluster=${1#-}
+		shift
+		while [ -n "$_cluster" ]; do
+			_rest=${_cluster#?}
+			_ch=${_cluster%"$_rest"}
+			case "$_ch" in
+			L) TAG_TYPE="LABEL" ;;
+			P) INCLUDE_PSEUDO=1 ;;
+			p) INCLUDE_PSEUDO=0 ;;
+			U) TAG_TYPE="UUID" ;;
+			h) usage; exit 0 ;;
+			V) printf '%s %s\n' "$PROG" "$VERSION"; exit 0 ;;
+			f)
+				if [ -n "$_rest" ]; then
+					FILTER_ARG=$_rest
+					_rest=""
+				else
+					[ $# -ge 1 ] || die "option -f requires an argument"
+					FILTER_ARG=$1
+					shift
+				fi
+				;;
+			t)
+				if [ -n "$_rest" ]; then
+					TAG_TYPE=$_rest
+					_rest=""
+				else
+					[ $# -ge 1 ] || die "option -t requires an argument"
+					TAG_TYPE=$1
+					shift
+				fi
+				;;
+			*) die "unknown option: -$_ch" ;;
+			esac
+			_cluster=$_rest
+		done
+		;;
+	--*)
+		die "unknown option: $1"
+		;;
+	*)
+		break
+		;;
+	esac
+done
+
+if [ -n "$TAG_TYPE" ]; then
+	case "$TAG_TYPE" in
+	UUID|LABEL|PARTUUID|PARTLABEL) ;;
+	*) die "unsupported tag type: $TAG_TYPE (expected UUID, LABEL, PARTUUID, or PARTLABEL)" ;;
+	esac
+fi
+
+[ $# -eq 1 ] || die "expected a single <root> directory argument (try --help)"
+
+MOUNTINFO_FILE=${GENFSTAB_MOUNTINFO:-/proc/self/mountinfo}
+SWAPS_FILE=${GENFSTAB_SWAPS:-/proc/swaps}
+
+root_arg=$1
+if [ -d "$root_arg" ]; then
+	ROOT_DIR=$(cd -- "$root_arg" && pwd -P) || die "cannot access root directory: $root_arg"
+elif [ -n "${GENFSTAB_MOUNTINFO:-}" ]; then
+	normalize_path "$root_arg"
+	ROOT_DIR=$NORM_PATH
+else
+	die "root directory does not exist: $root_arg"
+fi
+
+FILTER_PATH=""
+if [ -n "$FILTER_ARG" ]; then
+	if [ -d "$FILTER_ARG" ]; then
+		_fc=$(cd -- "$FILTER_ARG" && pwd -P)
+	else
+		normalize_path "$FILTER_ARG"
+		_fc=$NORM_PATH
+	fi
+	if strip_root "$_fc"; then
+		FILTER_PATH=$TARGET_PATH
+	else
+		FILTER_PATH=$_fc
+	fi
+fi
+
+[ -r "$MOUNTINFO_FILE" ] || die "cannot read mountinfo: $MOUNTINFO_FILE"
+
+while IFS= read -r _line; do
+	[ -n "$_line" ] || continue
+	index_mountinfo_line "$_line"
+done < "$MOUNTINFO_FILE"
+
+while IFS= read -r _line; do
+	[ -n "$_line" ] || continue
+	process_mountinfo_line "$_line"
+done < "$MOUNTINFO_FILE"
+
+if [ -r "$SWAPS_FILE" ]; then
+	while IFS= read -r _line; do
+		[ -n "$_line" ] || continue
+		process_swap_line "$_line"
+	done < "$SWAPS_FILE"
+fi
+
+exit 0

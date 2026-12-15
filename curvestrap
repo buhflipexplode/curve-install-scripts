@@ -1,0 +1,575 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (C) 2026 by buhflipexplode <buhflipexplode@proton.me>
+#
+# curvestrap: bootstrap a Curve Linux root filesystem using repoc.
+
+set -eu
+
+PROG="curvestrap"
+VERSION="0.1.0"
+
+DEFAULT_MIRROR='https://huggingface.co/datasets/buhflipexplode/curve-bin/resolve/main/packages/$arch'
+
+BASE_CORE_PKGS="filesystem lovelibc curio oksh credere credere-awk credere-diff \
+runit runit-curve skalibs mdevd plugd repoc ca-certificates libcurl openssl \
+libarchive zlib zstd bzip2 xz lz4 expat ncurses libedit less mandoc iana-etc \
+tzdata libcap libuuid ext4tools orsync"
+
+NL="
+"
+
+MOUNTS=""
+TMPCONF=""
+MOUNT_ACTIVE=0
+
+warn() {
+	printf '%s: warning: %s\n' "$PROG" "$*" >&2
+}
+
+note() {
+	printf '%s: %s\n' "$PROG" "$*" >&2
+}
+
+die() {
+	printf '%s: error: %s\n' "$PROG" "$*" >&2
+	exit 1
+}
+
+usage() {
+	cat <<EOF
+usage: $PROG [-cDGiKMNPUhV] [-C <config>] <newroot> [<pkg|base>...]
+
+Bootstrap a Curve Linux installation into <newroot> using repoc.
+
+Options:
+  -c             Use the host package cache (/var/cache/repoc/pkg)
+  -C <config>    Use <config> as the repoc configuration file
+  -D             Skip dependency checks (pass -dd to repoc)
+  -G             Skip copying or initializing the target keyring
+  -i             Prompt for confirmation during package installation
+  -K             Initialize a fresh keyring in <newroot>
+  -M             Do not write or copy <newroot>/etc/repoc.conf
+  -N             Run in unprivileged or namespace mode
+  -P             Copy the active host repoc configuration to <newroot>
+  -U             Install local package files via repoc -U
+  -h, --help     Display this usage summary and exit
+  -V, --version  Display version information and exit
+
+If no packages are given, or if "base" is listed, the Curve core userland
+package set is selected.
+EOF
+}
+
+record_mount() {
+	if [ -z "$MOUNTS" ]; then
+		MOUNTS=$1
+	else
+		MOUNTS="${1}${NL}${MOUNTS}"
+	fi
+}
+
+unmount_all() {
+	while [ -n "$MOUNTS" ]; do
+		case "$MOUNTS" in
+		*"$NL"*)
+			_mp=${MOUNTS%%"$NL"*}
+			MOUNTS=${MOUNTS#*"$NL"}
+			;;
+		*)
+			_mp=$MOUNTS
+			MOUNTS=""
+			;;
+		esac
+		[ -n "$_mp" ] || continue
+		umount "$_mp" 2>/dev/null || umount -l "$_mp" 2>/dev/null || true
+	done
+}
+
+cleanup() {
+	unmount_all
+	if [ -n "$TMPCONF" ] && [ -f "$TMPCONF" ]; then
+		rm -f "$TMPCONF"
+		TMPCONF=""
+	fi
+}
+
+trap 'cleanup' EXIT
+trap 'cleanup; trap - INT; kill -INT $$' INT
+trap 'cleanup; trap - TERM; kill -TERM $$' TERM
+
+host_efivars_mounted() {
+	[ -d /sys/firmware/efi/efivars ] || return 1
+	if [ -r /proc/self/mountinfo ]; then
+		while IFS= read -r _line; do
+			case "$_line" in
+			*" /sys/firmware/efi/efivars "*) return 0 ;;
+			esac
+		done < /proc/self/mountinfo
+	elif [ -r /proc/mounts ]; then
+		while IFS= read -r _line; do
+			case "$_line" in
+			*" /sys/firmware/efi/efivars "*) return 0 ;;
+			esac
+		done < /proc/mounts
+	fi
+	return 1
+}
+
+write_default_repoc_conf() {
+	_dest=$1
+	cat > "$_dest" <<EOF
+[options]
+RootDir = /
+DBPath = /var/lib/repoc
+CacheDir = /var/cache/repoc/pkg
+PolicyFile = /usr/share/repoc/license-policy.conf
+Architecture = x86_64
+SigLevel = Required
+
+[core]
+Server = $DEFAULT_MIRROR
+EOF
+	chmod 0644 "$_dest"
+}
+
+prepare_layout() {
+	_pfx=$1
+	mkdir -p \
+		"$_pfx/dev" \
+		"$_pfx/proc" \
+		"$_pfx/sys" \
+		"$_pfx/run" \
+		"$_pfx/tmp" \
+		"$_pfx/root" \
+		"$_pfx/var/lib/repoc/local" \
+		"$_pfx/var/lib/repoc/sync" \
+		"$_pfx/var/cache/repoc/pkg" \
+		"$_pfx/var/log" \
+		"$_pfx/etc/repoc.d/keyrings"
+	chmod 0555 "$_pfx/proc" "$_pfx/sys" 2>/dev/null || true
+	chmod 1777 "$_pfx/tmp"
+	chmod 0750 "$_pfx/root"
+}
+
+mount_api_fs() {
+	_pfx=$1
+	_unpriv=$2
+
+	if ! mount -t proc -o nosuid,noexec,nodev proc "$_pfx/proc" 2>/dev/null; then
+		if [ "$_unpriv" -eq 1 ]; then
+			note "skipping API filesystem mounts in unprivileged mode"
+		else
+			warn "cannot mount /proc inside target; continuing without API mounts"
+		fi
+		MOUNT_ACTIVE=0
+		return 0
+	fi
+	record_mount "$_pfx/proc"
+	MOUNT_ACTIVE=1
+
+	if mount -t sysfs -o nosuid,noexec,nodev sysfs "$_pfx/sys" 2>/dev/null; then
+		record_mount "$_pfx/sys"
+		if host_efivars_mounted && [ -d "$_pfx/sys/firmware/efi/efivars" ]; then
+			if mount -t efivarfs -o nosuid,noexec,nodev efivarfs \
+				"$_pfx/sys/firmware/efi/efivars" 2>/dev/null; then
+				record_mount "$_pfx/sys/firmware/efi/efivars"
+			fi
+		fi
+	elif [ "$_unpriv" -eq 0 ]; then
+		die "failed to mount sysfs on $_pfx/sys"
+	fi
+
+	if mount -o bind /dev "$_pfx/dev" 2>/dev/null; then
+		record_mount "$_pfx/dev"
+		[ -d "$_pfx/dev/pts" ] || mkdir -p "$_pfx/dev/pts" 2>/dev/null || true
+		if [ -d "$_pfx/dev/pts" ]; then
+			if mount -t devpts -o mode=0620,gid=5,nosuid,noexec devpts \
+				"$_pfx/dev/pts" 2>/dev/null || \
+			   mount -t devpts -o mode=0620,nosuid,noexec devpts \
+				"$_pfx/dev/pts" 2>/dev/null || \
+			   mount -t devpts -o nosuid,noexec devpts \
+				"$_pfx/dev/pts" 2>/dev/null; then
+				record_mount "$_pfx/dev/pts"
+			fi
+		fi
+		[ -d "$_pfx/dev/shm" ] || mkdir -p "$_pfx/dev/shm" 2>/dev/null || true
+		if [ -d "$_pfx/dev/shm" ]; then
+			if mount -t tmpfs -o mode=1777,nosuid,nodev shm \
+				"$_pfx/dev/shm" 2>/dev/null; then
+				record_mount "$_pfx/dev/shm"
+			fi
+		fi
+	elif [ "$_unpriv" -eq 0 ]; then
+		die "failed to bind-mount /dev on $_pfx/dev"
+	fi
+
+	if mount -t tmpfs -o mode=0755,nosuid,nodev run "$_pfx/run" 2>/dev/null; then
+		record_mount "$_pfx/run"
+	elif [ "$_unpriv" -eq 0 ]; then
+		die "failed to mount tmpfs on $_pfx/run"
+	fi
+
+	if mount -t tmpfs -o mode=1777,nosuid,nodev tmp "$_pfx/tmp" 2>/dev/null; then
+		record_mount "$_pfx/tmp"
+	elif [ "$_unpriv" -eq 0 ]; then
+		die "failed to mount tmpfs on $_pfx/tmp"
+	fi
+}
+
+dir_has_files() {
+	_d=$1
+	[ -d "$_d" ] || return 1
+	for _f in "$_d"/*; do
+		[ -e "$_f" ] && return 0
+	done
+	return 1
+}
+
+populate_keyring_from_dir() {
+	_src=$1
+	_root=$2
+	_cfg=$3
+	_dst_pfx=$4
+	_populated=0
+
+	if [ -f "$_src/curve.pub" ]; then
+		if [ -f "$_src/curve-trusted" ]; then
+			if command -v repoc-key >/dev/null 2>&1; then
+				repoc-key --config "$_cfg" --populate -r "$_root" "$_src" >/dev/null
+			else
+				cp -p "$_src/curve.pub" "$_dst_pfx/etc/repoc.d/keyrings/curve.pub"
+				cp -p "$_src/curve-trusted" "$_dst_pfx/etc/repoc.d/keyrings/curve-trusted"
+				if [ -f "$_src/curve-revoked" ]; then
+					cp -p "$_src/curve-revoked" "$_dst_pfx/etc/repoc.d/keyrings/curve-revoked"
+				fi
+			fi
+		else
+			if command -v repoc-key >/dev/null 2>&1; then
+				repoc-key --config "$_cfg" --import -r "$_root" "$_src/curve.pub" >/dev/null
+			else
+				cp -p "$_src/curve.pub" "$_dst_pfx/etc/repoc.d/keyrings/curve.pub"
+			fi
+		fi
+		_populated=1
+	fi
+
+	for _pub in "$_src"/*.pub; do
+		[ -f "$_pub" ] || continue
+		case "$_pub" in
+		*/curve.pub) continue ;;
+		esac
+		if command -v repoc-key >/dev/null 2>&1; then
+			repoc-key --config "$_cfg" --import -r "$_root" "$_pub" >/dev/null
+		else
+			cp -p "$_pub" "$_dst_pfx/etc/repoc.d/keyrings/"
+		fi
+		_populated=1
+	done
+
+	[ "$_populated" -eq 1 ]
+}
+
+setup_keyring() {
+	_root=$1
+	_pfx=$2
+	_cfg=$3
+	_skip=$4
+	_fresh=$5
+
+	if [ "$_skip" -eq 1 ]; then
+		return 0
+	fi
+
+	_dst="$_pfx/etc/repoc.d/keyrings"
+	mkdir -p "$_dst"
+
+	if [ "$_fresh" -eq 1 ]; then
+		rm -f "$_dst/curve.pub" "$_dst/curve-trusted" "$_dst/curve-revoked"
+		if command -v repoc-key >/dev/null 2>&1; then
+			repoc-key --config "$_cfg" --init -r "$_root" >/dev/null
+		fi
+		if populate_keyring_from_dir /usr/share/repoc/keyrings "$_root" "$_cfg" "$_pfx"; then
+			return 0
+		fi
+		if populate_keyring_from_dir /etc/repoc.d/keyrings "$_root" "$_cfg" "$_pfx"; then
+			return 0
+		fi
+		return 0
+	fi
+
+	# Default: copy host /etc/repoc.d/keyrings if populated, else populate from
+	# /usr/share/repoc/keyrings.
+	if [ -s /etc/repoc.d/keyrings/curve.pub ] || dir_has_files /etc/repoc.d/keyrings; then
+		for _f in /etc/repoc.d/keyrings/*; do
+			[ -f "$_f" ] || continue
+			cp -p "$_f" "$_dst/"
+		done
+		return 0
+	fi
+
+	if command -v repoc-key >/dev/null 2>&1; then
+		repoc-key --config "$_cfg" --init -r "$_root" >/dev/null
+	fi
+	populate_keyring_from_dir /usr/share/repoc/keyrings "$_root" "$_cfg" "$_pfx" || true
+}
+
+opt_host_cache=0
+opt_config=""
+opt_nodeps=0
+opt_no_keyring=0
+opt_interactive=0
+opt_init_keyring=0
+opt_no_conf=0
+opt_unshare=0
+opt_copy_conf=0
+opt_upgrade=0
+
+# Preserve original arguments in case -N needs to re-exec under unshare.
+if [ "${CURVESTRAP_UNSHARED:-0}" != "1" ]; then
+	_need_unshare=0
+	_skip_next=0
+	for _a in "$@"; do
+		if [ "$_skip_next" -eq 1 ]; then
+			_skip_next=0
+			continue
+		fi
+		case "$_a" in
+		--) break ;;
+		--*) ;;
+		-C) _skip_next=1 ;;
+		-C*) ;;
+		-*N*) _need_unshare=1; break ;;
+		-*) ;;
+		*) break ;;
+		esac
+	done
+	if [ "$_need_unshare" -eq 1 ] && [ "$(id -u)" -ne 0 ] && \
+		command -v unshare >/dev/null 2>&1; then
+		if unshare -r -m -p -f /bin/true >/dev/null 2>&1; then
+			CURVESTRAP_UNSHARED=1
+			export CURVESTRAP_UNSHARED
+			exec unshare -r -m -p -f "$0" "$@"
+		fi
+	fi
+fi
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--help)
+		usage
+		exit 0
+		;;
+	--version)
+		printf '%s %s\n' "$PROG" "$VERSION"
+		exit 0
+		;;
+	--)
+		shift
+		break
+		;;
+	-C)
+		[ $# -ge 2 ] || die "option -C requires an argument"
+		opt_config=$2
+		shift 2
+		;;
+	-C?*)
+		opt_config=${1#-C}
+		shift
+		;;
+	-[!-]*)
+		_cluster=${1#-}
+		shift
+		while [ -n "$_cluster" ]; do
+			_rest=${_cluster#?}
+			_ch=${_cluster%"$_rest"}
+			case "$_ch" in
+			c) opt_host_cache=1 ;;
+			D) opt_nodeps=1 ;;
+			G) opt_no_keyring=1 ;;
+			i) opt_interactive=1 ;;
+			K) opt_init_keyring=1 ;;
+			M) opt_no_conf=1 ;;
+			N) opt_unshare=1 ;;
+			P) opt_copy_conf=1 ;;
+			U) opt_upgrade=1 ;;
+			h) usage; exit 0 ;;
+			V) printf '%s %s\n' "$PROG" "$VERSION"; exit 0 ;;
+			C)
+				if [ -n "$_rest" ]; then
+					opt_config=$_rest
+					_rest=""
+				else
+					[ $# -ge 1 ] || die "option -C requires an argument"
+					opt_config=$1
+					shift
+				fi
+				;;
+			*) die "unknown option: -$_ch" ;;
+			esac
+			_cluster=$_rest
+		done
+		;;
+	--*)
+		die "unknown option: $1"
+		;;
+	*)
+		break
+		;;
+	esac
+done
+
+if [ "$opt_no_keyring" -eq 1 ] && [ "$opt_init_keyring" -eq 1 ]; then
+	die "options -G and -K cannot be used together"
+fi
+if [ "$opt_no_conf" -eq 1 ] && [ "$opt_copy_conf" -eq 1 ]; then
+	die "options -M and -P cannot be used together"
+fi
+
+[ $# -ge 1 ] || die "missing target root directory (try --help)"
+
+newroot_arg=$1
+shift
+
+[ -e "$newroot_arg" ] || die "target root does not exist: $newroot_arg"
+[ -d "$newroot_arg" ] || die "target root is not a directory: $newroot_arg"
+
+newroot=$(cd -- "$newroot_arg" && pwd -P) || die "cannot access target root: $newroot_arg"
+if [ "$newroot" = "/" ]; then
+	root_pfx=""
+else
+	root_pfx=$newroot
+fi
+
+command -v repoc >/dev/null 2>&1 || die "repoc not found in PATH"
+
+if [ -n "$opt_config" ]; then
+	[ -r "$opt_config" ] || die "cannot read config file: $opt_config"
+	host_conf=$opt_config
+elif [ -r /etc/repoc.conf ]; then
+	host_conf="/etc/repoc.conf"
+else
+	TMPCONF=$(mktemp "${TMPDIR:-/tmp}/curvestrap.conf.XXXXXX")
+	write_default_repoc_conf "$TMPCONF"
+	host_conf=$TMPCONF
+fi
+
+if [ "$opt_host_cache" -eq 1 ]; then
+	cache_dir="/var/cache/repoc/pkg"
+	mkdir -p "$cache_dir"
+else
+	cache_dir="$root_pfx/var/cache/repoc/pkg"
+fi
+
+prepare_layout "$root_pfx"
+mount_api_fs "$root_pfx" "$opt_unshare"
+setup_keyring "$newroot" "$root_pfx" "$host_conf" "$opt_no_keyring" "$opt_init_keyring"
+
+db_dir="$root_pfx/var/lib/repoc"
+log_file="$root_pfx/var/log/repoc.log"
+
+if [ "$opt_upgrade" -eq 1 ]; then
+	[ $# -ge 1 ] || die "option -U requires at least one package file"
+	if [ "$opt_interactive" -eq 0 ] && [ "$opt_nodeps" -eq 1 ]; then
+		repoc --config "$host_conf" --root "$newroot" -b "$db_dir" \
+			--cachedir "$cache_dir" --logfile "$log_file" \
+			--noconfirm -dd -U "$@"
+	elif [ "$opt_interactive" -eq 0 ]; then
+		repoc --config "$host_conf" --root "$newroot" -b "$db_dir" \
+			--cachedir "$cache_dir" --logfile "$log_file" \
+			--noconfirm -U "$@"
+	elif [ "$opt_nodeps" -eq 1 ]; then
+		repoc --config "$host_conf" --root "$newroot" -b "$db_dir" \
+			--cachedir "$cache_dir" --logfile "$log_file" \
+			-dd -U "$@"
+	else
+		repoc --config "$host_conf" --root "$newroot" -b "$db_dir" \
+			--cachedir "$cache_dir" --logfile "$log_file" \
+			-U "$@"
+	fi
+else
+	repoc --config "$host_conf" --root "$newroot" -b "$db_dir" \
+		--cachedir "$cache_dir" --logfile "$log_file" -Sy
+
+	if [ $# -eq 0 ]; then
+		set -- base
+	fi
+
+	include_cis=0
+	if repoc --config "$host_conf" --root "$newroot" -b "$db_dir" \
+		-Si curve-install-scripts >/dev/null 2>&1; then
+		include_cis=1
+	fi
+
+	raw_pkgs=""
+	for _arg in "$@"; do
+		if [ "$_arg" = "base" ]; then
+			raw_pkgs="${raw_pkgs} ${BASE_CORE_PKGS}"
+			if [ "$include_cis" -eq 1 ]; then
+				raw_pkgs="${raw_pkgs} curve-install-scripts"
+			fi
+		else
+			raw_pkgs="${raw_pkgs} ${_arg}"
+		fi
+	done
+
+	has_fs=0
+	seen=" "
+	ordered=""
+	for _p in $raw_pkgs; do
+		case "$seen" in
+		*" $_p "*) continue ;;
+		esac
+		seen="${seen}${_p} "
+		if [ "$_p" = "filesystem" ]; then
+			has_fs=1
+		else
+			ordered="${ordered} ${_p}"
+		fi
+	done
+	if [ "$has_fs" -eq 1 ]; then
+		ordered="filesystem${ordered}"
+	fi
+
+	set -f
+	# shellcheck disable=SC2086
+	set -- $ordered
+	set +f
+	[ $# -ge 1 ] || die "no packages selected for installation"
+
+	if [ "$opt_interactive" -eq 0 ] && [ "$opt_nodeps" -eq 1 ]; then
+		repoc --config "$host_conf" --root "$newroot" -b "$db_dir" \
+			--cachedir "$cache_dir" --logfile "$log_file" \
+			--noconfirm -dd -S "$@"
+	elif [ "$opt_interactive" -eq 0 ]; then
+		repoc --config "$host_conf" --root "$newroot" -b "$db_dir" \
+			--cachedir "$cache_dir" --logfile "$log_file" \
+			--noconfirm -S "$@"
+	elif [ "$opt_nodeps" -eq 1 ]; then
+		repoc --config "$host_conf" --root "$newroot" -b "$db_dir" \
+			--cachedir "$cache_dir" --logfile "$log_file" \
+			-dd -S "$@"
+	else
+		repoc --config "$host_conf" --root "$newroot" -b "$db_dir" \
+			--cachedir "$cache_dir" --logfile "$log_file" \
+			-S "$@"
+	fi
+fi
+
+mkdir -p "$root_pfx/etc"
+if [ "$opt_no_conf" -eq 0 ]; then
+	if [ "$opt_copy_conf" -eq 1 ]; then
+		cp "$host_conf" "$root_pfx/etc/repoc.conf"
+		chmod 0644 "$root_pfx/etc/repoc.conf"
+	else
+		write_default_repoc_conf "$root_pfx/etc/repoc.conf"
+	fi
+fi
+
+if [ -s /etc/resolv.conf ] && [ ! -e "$root_pfx/etc/resolv.conf" ] && \
+	[ ! -L "$root_pfx/etc/resolv.conf" ]; then
+	cp /etc/resolv.conf "$root_pfx/etc/resolv.conf"
+	chmod 0644 "$root_pfx/etc/resolv.conf"
+fi
+
+exit 0
