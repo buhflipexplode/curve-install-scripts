@@ -1,0 +1,53 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (C) 2026 by buhflipexplode <buhflipexplode@proton.me>
+#
+# sv-disable: disable runit services in /etc/runit/runsvdir/default (works live or in chroot).
+
+set -eu
+
+PROG="sv-disable"
+VERSION="0.2.0"
+
+die() { printf '%s: error: %s\n' "$PROG" "$*" >&2; exit 1; }
+
+usage() {
+	cat <<EOF
+usage: $PROG [-r <root>] <service>...
+
+Disable one or more runit services under <root>/etc/runit/runsvdir/default.
+EOF
+}
+
+ROOT_DIR="/"
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-h|--help) usage; exit 0 ;;
+	-V|--version) printf '%s %s\n' "$PROG" "$VERSION"; exit 0 ;;
+	-r) [ $# -ge 2 ] || die "option -r requires a directory"; ROOT_DIR=$2; shift 2 ;;
+	-r?*) ROOT_DIR=${1#-r}; shift ;;
+	--) shift; break ;;
+	-*) die "unknown option: $1" ;;
+	*) break ;;
+	esac
+done
+
+ROOT_ABS=$(cd -- "$ROOT_DIR" && pwd -P) || die "cannot access root: $ROOT_DIR"
+if [ "$ROOT_ABS" = "/" ]; then PFX=""; else PFX=$ROOT_ABS; fi
+
+SV_DEF="${PFX}/etc/runit/runsvdir/default"
+
+[ $# -ge 1 ] || die "specify at least one service name (try --help)"
+
+for _svc in "$@"; do
+	case "$_svc" in
+	*/*|""|.|..) die "invalid service name: $_svc" ;;
+	esac
+	if [ -L "${SV_DEF}/${_svc}" ] || [ -e "${SV_DEF}/${_svc}" ]; then
+		rm -rf "${SV_DEF}/${_svc}"
+		printf 'disabled %s\n' "$_svc"
+	else
+		printf 'already disabled: %s\n' "$_svc"
+	fi
+done

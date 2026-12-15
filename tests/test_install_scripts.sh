@@ -51,11 +51,11 @@ assert_not_contains() {
 
 # ---- 1. CLI help/version/error tests ----
 
-for tool in curvestrap curve-chroot genfstab; do
+for tool in curvestrap curve-chroot genfstab curve-boot sv-enable sv-disable cfdisk; do
 	out=$("$REPO_DIR/$tool" --version)
-	assert_contains "$out" "$tool 0.1.1" "$tool --version"
+	assert_contains "$out" "$tool 0.2.0" "$tool --version"
 	out=$("$REPO_DIR/$tool" -V)
-	assert_contains "$out" "$tool 0.1.1" "$tool -V"
+	assert_contains "$out" "$tool 0.2.0" "$tool -V"
 	out=$("$REPO_DIR/$tool" --help)
 	assert_contains "$out" "usage: $tool" "$tool --help"
 	out=$("$REPO_DIR/$tool" -h)
@@ -347,6 +347,19 @@ if [ -s /etc/resolv.conf ]; then
 	[ -s "$ROOT3/etc/resolv.conf" ] && pass "curvestrap copies host resolv.conf when target lacks one" || fail "curvestrap copies host resolv.conf when target lacks one"
 fi
 
+# Test 3d: curvestrap base-devel and gui/desktop aliases
+ROOT4="$TMP/root4"
+mkdir -p "$ROOT4"
+: > "$CS_LOG"
+PATH="$CS_MOCK:$PATH" MOCK_HAS_CIS=1 MOCK_HAS_KFS=1 "$REPO_DIR/curvestrap" -N -G -M -C "$CUSTOM_CONF" "$ROOT4" base base-devel gui
+repoc_calls4=$(cat "$CS_LOG")
+assert_contains "$repoc_calls4" "clang" "curvestrap base-devel includes clang"
+assert_contains "$repoc_calls4" "cmake" "curvestrap base-devel includes cmake"
+assert_contains "$repoc_calls4" "bmake" "curvestrap base-devel includes bmake"
+assert_contains "$repoc_calls4" "curvewm" "curvestrap gui includes curvewm"
+assert_contains "$repoc_calls4" "yserver" "curvestrap gui includes yserver"
+assert_contains "$repoc_calls4" "seatd" "curvestrap gui includes seatd"
+
 # Conflicting flags
 if "$REPO_DIR/curvestrap" -G -K "$ROOT1" >/dev/null 2>&1; then
 	fail "curvestrap rejects -G -K"
@@ -392,6 +405,102 @@ if "$REPO_DIR/curve-chroot" "$TMP/does-not-exist" >/dev/null 2>&1; then
 else
 	pass "curve-chroot rejects non-existent directory"
 fi
+
+# ---- 5. sv-enable / sv-disable unit tests ----
+
+SV_ROOT="$TMP/svroot"
+mkdir -p "$SV_ROOT/etc/sv/dhcpcd" "$SV_ROOT/etc/sv/seatd"
+printf '#!/bin/sh\nexec dhcpcd -B\n' > "$SV_ROOT/etc/sv/dhcpcd/run"
+printf '#!/bin/sh\nexec seatd\n' > "$SV_ROOT/etc/sv/seatd/run"
+chmod 0755 "$SV_ROOT/etc/sv/dhcpcd/run" "$SV_ROOT/etc/sv/seatd/run"
+
+"$REPO_DIR/sv-enable" -r "$SV_ROOT" dhcpcd seatd >/dev/null
+[ -L "$SV_ROOT/etc/runit/runsvdir/default/dhcpcd" ] && pass "sv-enable creates dhcpcd symlink" || fail "sv-enable creates dhcpcd symlink"
+[ -L "$SV_ROOT/etc/runit/runsvdir/default/seatd" ] && pass "sv-enable creates seatd symlink" || fail "sv-enable creates seatd symlink"
+sv_list=$("$REPO_DIR/sv-enable" -r "$SV_ROOT" -l)
+assert_contains "$sv_list" "dhcpcd" "sv-enable -l lists dhcpcd"
+assert_contains "$sv_list" "seatd" "sv-enable -l lists seatd"
+"$REPO_DIR/sv-disable" -r "$SV_ROOT" seatd >/dev/null
+[ ! -e "$SV_ROOT/etc/runit/runsvdir/default/seatd" ] && [ ! -L "$SV_ROOT/etc/runit/runsvdir/default/seatd" ] && pass "sv-disable removes seatd symlink" || fail "sv-disable removes seatd symlink"
+if "$REPO_DIR/sv-enable" -r "$SV_ROOT" nonexistent >/dev/null 2>&1; then
+	fail "sv-enable rejects missing service"
+else
+	pass "sv-enable rejects missing service"
+fi
+
+# ---- 6. cfdisk GPT & MBR tests ----
+
+CF_IMG="$TMP/disk.img"
+truncate -s 64M "$CF_IMG"
+"$REPO_DIR/cfdisk" --script "label gpt; new 16M efi; new 100% linux; write" "$CF_IMG"
+cf_gpt=$("$REPO_DIR/cfdisk" -p "$CF_IMG")
+assert_contains "$cf_gpt" "label gpt" "cfdisk writes valid GPT label"
+assert_contains "$cf_gpt" "EFI System" "cfdisk creates GPT EFI System partition"
+assert_contains "$cf_gpt" "Linux filesystem" "cfdisk creates GPT Linux filesystem partition"
+
+"$REPO_DIR/cfdisk" --script "label dos; new 16M efi; boot 1; new 100% linux; write" "$CF_IMG"
+cf_mbr=$("$REPO_DIR/cfdisk" -p "$CF_IMG")
+assert_contains "$cf_mbr" "label dos" "cfdisk writes valid MBR label"
+assert_contains "$cf_mbr" "*" "cfdisk sets MBR bootable flag"
+assert_contains "$cf_mbr" "Linux filesystem" "cfdisk creates MBR Linux partition"
+
+# ---- 7. curve-boot UEFI, BIOS & initramfs tests ----
+
+CB_ROOT="$TMP/cbroot"
+CB_EFI="$TMP/cbefi"
+CB_EV="$TMP/efivars"
+CB_SYS="$TMP/sysblock"
+CB_BIN="$TMP/cbbin"
+mkdir -p "$CB_ROOT/boot" "$CB_ROOT/usr/share/limine" "$CB_EFI/EFI/GRUB" "$CB_EV" "$CB_SYS/nvme0n1p1" "$CB_BIN"
+printf 'FAKEKERNEL' > "$CB_ROOT/boot/vmlinuz-6.16.1-curve"
+printf 'FAKEEFI' > "$CB_ROOT/usr/share/limine/BOOTX64.EFI"
+printf 'FAKEBIOS' > "$CB_ROOT/usr/share/limine/limine-bios.sys"
+printf 'HOSTGRUB' > "$CB_EFI/EFI/GRUB/grubx64.efi"
+printf '1\n' > "$CB_SYS/nvme0n1p1/partition"
+printf '2048\n' > "$CB_SYS/nvme0n1p1/start"
+printf '204800\n' > "$CB_SYS/nvme0n1p1/size"
+printf 'PARTUUID=12345678-1234-5678-9abc-def012345678\n' > "$CB_SYS/nvme0n1p1/uevent"
+
+CB_MI="$TMP/cb-mountinfo"
+cat > "$CB_MI" <<EOF
+30 20 259:1 / ${CB_ROOT} rw,relatime - kestrel /dev/nvme1n1p2 rw
+31 20 259:2 / ${CB_EFI} rw,relatime - vfat /dev/nvme0n1p1 rw
+EOF
+
+cat > "$CB_BIN/limine" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" > "${CB_LIMINE_LOG}"
+exit 0
+EOF
+chmod 0755 "$CB_BIN/limine"
+
+CURVE_BOOT_HELPER="$REPO_DIR/curve-boot-helper" \
+CURVE_BOOT_MOUNTINFO="$CB_MI" \
+CURVE_BOOT_EFIVARS="$CB_EV" \
+CURVE_BOOT_SYSBLOCK="$CB_SYS" \
+"$REPO_DIR/curve-boot" install --root "$CB_ROOT" --efi-directory "$CB_EFI" \
+	--bootloader-id Curve --root-uuid 11111111-2222-3333-4444-555555555555 \
+	--root-fstype kestrel >/dev/null
+
+[ -f "$CB_EFI/EFI/Curve/BOOTX64.EFI" ] && pass "curve-boot installs Limine BOOTX64.EFI" || fail "curve-boot installs Limine BOOTX64.EFI"
+[ -s "$CB_EFI/EFI/Curve/initramfs-6.16.1-curve.img" ] && pass "curve-boot generates initramfs in EFI dir" || fail "curve-boot generates initramfs in EFI dir"
+[ -f "$CB_EFI/EFI/GRUB/grubx64.efi" ] && pass "curve-boot preserves existing host GRUB EFI" || fail "curve-boot preserves existing host GRUB EFI"
+cb_lconf=$(cat "$CB_EFI/EFI/Curve/limine.conf")
+assert_contains "$cb_lconf" "root=UUID=11111111-2222-3333-4444-555555555555 rootfstype=kestrel rw" "curve-boot writes KestrelFS UUID cmdline"
+[ -s "$CB_EV/Boot0000-8be4df61-93ca-11d2-aa0d-00e098032b8c" ] && pass "curve-boot writes UEFI Boot0000 efivar" || fail "curve-boot writes UEFI Boot0000 efivar"
+[ -s "$CB_EV/BootOrder-8be4df61-93ca-11d2-aa0d-00e098032b8c" ] && pass "curve-boot writes UEFI BootOrder efivar" || fail "curve-boot writes UEFI BootOrder efivar"
+
+CB_LIMINE_LOG="$TMP/limine.log"
+export CB_LIMINE_LOG
+PATH="$CB_BIN:$PATH" \
+CURVE_BOOT_HELPER="$REPO_DIR/curve-boot-helper" \
+CURVE_BOOT_MOUNTINFO="$CB_MI" \
+"$REPO_DIR/curve-boot" install --root "$CB_ROOT" --boot-directory "$CB_ROOT/boot" \
+	--bios /dev/fakebios --root-uuid 11111111-2222-3333-4444-555555555555 \
+	--root-fstype kestrel >/dev/null 2>&1
+[ -f "$CB_ROOT/boot/limine/limine-bios.sys" ] && pass "curve-boot --bios installs limine-bios.sys" || fail "curve-boot --bios installs limine-bios.sys"
+cb_blog=$(cat "$CB_LIMINE_LOG")
+assert_contains "$cb_blog" "bios-install /dev/fakebios" "curve-boot --bios invokes limine bios-install"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

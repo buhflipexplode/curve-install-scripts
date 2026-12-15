@@ -1,0 +1,416 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (C) 2026 by buhflipexplode <buhflipexplode@proton.me>
+#
+# curve-boot: install Limine bootloader, UUID/KestrelFS/ext4 initramfs, and UEFI NVRAM entry.
+
+set -eu
+
+PROG="curve-boot"
+VERSION="0.2.0"
+
+HELPER="${CURVE_BOOT_HELPER:-/usr/lib/curve-install-scripts/curve-boot-helper}"
+if [ ! -x "$HELPER" ]; then
+	_selfdir=$(cd -- "$(dirname -- "$0")" && pwd -P)
+	if [ -x "$_selfdir/curve-boot-helper" ]; then
+		HELPER="$_selfdir/curve-boot-helper"
+	fi
+fi
+
+note() { printf '%s: %s\n' "$PROG" "$*" >&2; }
+warn() { printf '%s: warning: %s\n' "$PROG" "$*" >&2; }
+die() { printf '%s: error: %s\n' "$PROG" "$*" >&2; exit 1; }
+
+usage() {
+	cat <<EOF
+usage: $PROG install --efi-directory=<dir> [--bootloader-id=<id>] [--root=<dir>] [--kernel=<path>] [--extra-cmdline=<args>] [--no-nvram]
+       $PROG install --bios <disk> [--boot-directory=<dir>] [--root=<dir>] [--kernel=<path>] [--extra-cmdline=<args>]
+       $PROG mkinitramfs [--root=<dir>] --output=<path>
+
+Install Curve Linux's Limine bootloader and UUID/KestrelFS/ext4 initramfs.
+EOF
+}
+
+find_kernel() {
+	_pfx=$1
+	if [ -n "$OPT_KERNEL" ]; then
+		[ -f "$OPT_KERNEL" ] || die "kernel not found: $OPT_KERNEL"
+		printf '%s' "$OPT_KERNEL"
+		return 0
+	fi
+	for _k in "${_pfx}/boot"/vmlinuz-*-curve "${_pfx}/boot"/vmlinuz-*; do
+		if [ -f "$_k" ]; then
+			printf '%s' "$_k"
+			return 0
+		fi
+	done
+	die "no kernel image found under ${_pfx}/boot"
+}
+
+detect_mount_info() {
+	_target=$1
+	_mi="${CURVE_BOOT_MOUNTINFO:-/proc/self/mountinfo}"
+	[ -r "$_mi" ] || return 1
+	_best_dev=""
+	_best_fs=""
+	_best_len=-1
+	while IFS= read -r _line; do
+		set -f
+		# shellcheck disable=SC2086
+		set -- $_line
+		set +f
+		[ $# -ge 9 ] || continue
+		_mp=$5
+		shift 6
+		while [ $# -gt 0 ] && [ "$1" != "-" ]; do shift; done
+		[ $# -ge 3 ] || continue
+		_fs=$2
+		_src=$3
+		case "$_src" in
+		/dev/*) ;;
+		*) continue ;;
+		esac
+		_match=0
+		if [ "$_mp" = "$_target" ]; then
+			_match=1
+		elif [ "$_mp" = "/" ]; then
+			_match=1
+		else
+			case "$_target" in
+			"$_mp"/*) _match=1 ;;
+			esac
+		fi
+		if [ "$_match" -eq 1 ]; then
+			_len=${#_mp}
+			if [ "$_len" -gt "$_best_len" ]; then
+				_best_len=$_len
+				_best_dev=$_src
+				_best_fs=$_fs
+			fi
+		fi
+	done < "$_mi"
+	[ -n "$_best_dev" ] || return 1
+	MOUNT_DEV=$_best_dev
+	MOUNT_FS=$_best_fs
+	return 0
+}
+
+build_initramfs() {
+	_pfx=$1
+	_out=$2
+	[ -x "$HELPER" ] || die "curve-boot-helper not found: $HELPER"
+
+	_stage=$(mktemp -d "${TMPDIR:-/tmp}/curve-initrd.XXXXXX")
+	trap 'rm -rf "$_stage"' EXIT INT TERM
+
+	mkdir -p "$_stage/bin" "$_stage/sbin" "$_stage/usr/bin" "$_stage/usr/sbin" \
+		"$_stage/usr/lib" "$_stage/lib" "$_stage/proc" "$_stage/sys" \
+		"$_stage/dev" "$_stage/newroot" "$_stage/run" "$_stage/tmp"
+
+	_libc="${_pfx}/usr/lib/libc.so"
+	[ -f "$_libc" ] || _libc="/usr/lib/libc.so"
+	[ -f "$_libc" ] || _libc="/lib/libc.so"
+	[ -f "$_libc" ] || die "cannot locate lovelibc libc.so"
+	cp -L "$_libc" "$_stage/usr/lib/libc.so"
+	chmod 0755 "$_stage/usr/lib/libc.so"
+	ln -sf ../usr/lib/libc.so "$_stage/lib/ld-musl-x86_64.so.1"
+	ln -sf libc.so "$_stage/usr/lib/ld-musl-x86_64.so.1"
+
+	_curio="${_pfx}/usr/bin/curio"
+	[ -x "$_curio" ] || _curio="/usr/bin/curio"
+	[ -x "$_curio" ] || _curio="/bin/curio"
+	[ -x "$_curio" ] || die "cannot locate curio binary"
+	cp -L "$_curio" "$_stage/usr/bin/curio"
+	chmod 0755 "$_stage/usr/bin/curio"
+
+	_oksh="${_pfx}/usr/bin/oksh"
+	[ -x "$_oksh" ] || _oksh="/usr/bin/oksh"
+	[ -x "$_oksh" ] || _oksh="/bin/oksh"
+	[ -x "$_oksh" ] || _oksh="/bin/sh"
+	[ -x "$_oksh" ] || die "cannot locate oksh binary"
+	cp -L "$_oksh" "$_stage/usr/bin/oksh"
+	chmod 0755 "$_stage/usr/bin/oksh"
+	ln -sf ../usr/bin/oksh "$_stage/bin/sh"
+
+	for _app in blkid cat echo fstype ls mkdir mknod modprobe mount readlink sed sleep switch_root test tr umount; do
+		ln -sf curio "$_stage/usr/bin/$_app"
+		ln -sf ../usr/bin/curio "$_stage/bin/$_app"
+	done
+	for _sapp in blkid mount switch_root umount modprobe; do
+		ln -sf ../usr/bin/curio "$_stage/sbin/$_sapp"
+	done
+
+	cat > "$_stage/init" <<'INITEOF'
+#!/bin/sh
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+
+ROOT_SPEC=""
+ROOT_FSTYPE=""
+ROOT_RW="rw"
+INIT_BIN="/sbin/init"
+
+for arg in $(cat /proc/cmdline); do
+	case "$arg" in
+	root=*) ROOT_SPEC=${arg#root=} ;;
+	rootfstype=*) ROOT_FSTYPE=${arg#rootfstype=} ;;
+	init=*) INIT_BIN=${arg#init=} ;;
+	ro) ROOT_RW="ro" ;;
+	rw) ROOT_RW="rw" ;;
+	esac
+done
+
+resolve_root() {
+	case "$1" in
+	UUID=*)
+		blkid -U "${1#UUID=}" 2>/dev/null || true
+		;;
+	LABEL=*)
+		blkid -L "${1#LABEL=}" 2>/dev/null || true
+		;;
+	PARTUUID=*)
+		_want=${1#PARTUUID=}
+		for _u in /sys/class/block/*/uevent; do
+			[ -r "$_u" ] || continue
+			if grep -qi "^PARTUUID=${_want}$" "$_u" 2>/dev/null; then
+				_d=${_u%/uevent}
+				printf '/dev/%s\n' "${_d##*/}"
+				return 0
+			fi
+		done
+		;;
+	/dev/*)
+		[ -b "$1" ] && printf '%s\n' "$1"
+		;;
+	esac
+}
+
+DEV=""
+_tries=0
+while [ $_tries -lt 50 ]; do
+	DEV=$(resolve_root "$ROOT_SPEC")
+	if [ -n "$DEV" ] && [ -b "$DEV" ]; then
+		break
+	fi
+	sleep 0.2 2>/dev/null || sleep 1
+	_tries=$((_tries + 1))
+done
+
+if [ -z "$DEV" ] || [ ! -b "$DEV" ]; then
+	echo "curve-initramfs: root device not found: $ROOT_SPEC" >&2
+	exec /bin/sh
+fi
+
+if [ -z "$ROOT_FSTYPE" ]; then
+	ROOT_FSTYPE=$(fstype "$DEV" 2>/dev/null || blkid -o value -s TYPE "$DEV" 2>/dev/null || true)
+fi
+[ -n "$ROOT_FSTYPE" ] || ROOT_FSTYPE="kestrel"
+
+if ! mount -t "$ROOT_FSTYPE" -o "$ROOT_RW" "$DEV" /newroot; then
+	echo "curve-initramfs: failed to mount $DEV ($ROOT_FSTYPE) on /newroot" >&2
+	exec /bin/sh
+fi
+
+umount /dev 2>/dev/null || true
+umount /sys 2>/dev/null || true
+umount /proc 2>/dev/null || true
+exec switch_root /newroot "$INIT_BIN"
+INITEOF
+	chmod 0755 "$_stage/init"
+
+	mkdir -p "$(dirname -- "$_out")"
+	if command -v zstd >/dev/null 2>&1; then
+		"$HELPER" cpio "$_stage" - | zstd -q -f -19 -T1 -o "$_out"
+	elif command -v gzip >/dev/null 2>&1; then
+		"$HELPER" cpio "$_stage" - | gzip -9 > "$_out"
+	else
+		"$HELPER" cpio "$_stage" "$_out"
+	fi
+	rm -rf "$_stage"
+	trap - EXIT INT TERM
+}
+
+register_efi_nvram() {
+	_efidir=$1
+	_efipath=$2
+	_label=$3
+	_efivars="${CURVE_BOOT_EFIVARS:-/sys/firmware/efi/efivars}"
+
+	if [ ! -d "$_efivars" ]; then
+		warn "EFI variables directory $_efivars not available; skipping NVRAM registration"
+		return 0
+	fi
+	if ! detect_mount_info "$_efidir"; then
+		warn "could not detect block device for $_efidir; skipping NVRAM registration"
+		return 0
+	fi
+	_real=$(readlink -f "$MOUNT_DEV" 2>/dev/null || printf '%s' "$MOUNT_DEV")
+	_kname=${_real##*/}
+	_sys="${CURVE_BOOT_SYSBLOCK:-/sys/class/block}/$_kname"
+	if [ ! -r "$_sys/partition" ] || [ ! -r "$_sys/start" ] || [ ! -r "$_sys/size" ]; then
+		warn "sysfs partition geometry missing for $_kname; skipping NVRAM registration"
+		return 0
+	fi
+	_pnum=$(cat "$_sys/partition")
+	_start=$(cat "$_sys/start")
+	_size=$(cat "$_sys/size")
+	_partuuid=""
+	if [ -r "$_sys/uevent" ]; then
+		while IFS= read -r _ul; do
+			case "$_ul" in
+			PARTUUID=*) _partuuid=${_ul#PARTUUID=}; break ;;
+			esac
+		done < "$_sys/uevent"
+	fi
+	if [ -z "$_partuuid" ]; then
+		warn "PARTUUID missing for $_kname; skipping NVRAM registration"
+		return 0
+	fi
+	_slot=$("$HELPER" efivar "$_efivars" "$_pnum" "$_start" "$_size" "$_partuuid" "$_efipath" "$_label")
+	note "registered UEFI NVRAM entry $_slot ($_label -> $_efipath)"
+}
+
+[ $# -ge 1 ] || { usage >&2; exit 2; }
+case "$1" in
+-h|--help) usage; exit 0 ;;
+-V|--version) printf '%s %s\n' "$PROG" "$VERSION"; exit 0 ;;
+esac
+
+SUBCMD=$1
+shift
+
+OPT_MODE=""
+OPT_EFI_DIR=""
+OPT_BOOT_ID="Curve"
+OPT_BIOS_DISK=""
+OPT_BOOT_DIR="/boot"
+OPT_ROOT="/"
+OPT_KERNEL=""
+OPT_OUTPUT=""
+OPT_EXTRA_CMDLINE=""
+OPT_ROOT_UUID=""
+OPT_ROOT_FSTYPE=""
+OPT_NO_NVRAM=0
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-h|--help) usage; exit 0 ;;
+	-V|--version) printf '%s %s\n' "$PROG" "$VERSION"; exit 0 ;;
+	--efi-directory=*) OPT_MODE="efi"; OPT_EFI_DIR=${1#*=}; shift ;;
+	--efi-directory) [ $# -ge 2 ] || die "missing arg for --efi-directory"; OPT_MODE="efi"; OPT_EFI_DIR=$2; shift 2 ;;
+	--bootloader-id=*) OPT_BOOT_ID=${1#*=}; shift ;;
+	--bootloader-id) [ $# -ge 2 ] || die "missing arg for --bootloader-id"; OPT_BOOT_ID=$2; shift 2 ;;
+	--bios=*) OPT_MODE="bios"; OPT_BIOS_DISK=${1#*=}; shift ;;
+	--bios) [ $# -ge 2 ] || die "missing arg for --bios"; OPT_MODE="bios"; OPT_BIOS_DISK=$2; shift 2 ;;
+	--boot-directory=*) OPT_BOOT_DIR=${1#*=}; shift ;;
+	--boot-directory) [ $# -ge 2 ] || die "missing arg for --boot-directory"; OPT_BOOT_DIR=$2; shift 2 ;;
+	--root=*) OPT_ROOT=${1#*=}; shift ;;
+	--root) [ $# -ge 2 ] || die "missing arg for --root"; OPT_ROOT=$2; shift 2 ;;
+	--kernel=*) OPT_KERNEL=${1#*=}; shift ;;
+	--kernel) [ $# -ge 2 ] || die "missing arg for --kernel"; OPT_KERNEL=$2; shift 2 ;;
+	--output=*) OPT_OUTPUT=${1#*=}; shift ;;
+	--output) [ $# -ge 2 ] || die "missing arg for --output"; OPT_OUTPUT=$2; shift 2 ;;
+	--extra-cmdline=*) OPT_EXTRA_CMDLINE=${1#*=}; shift ;;
+	--extra-cmdline) [ $# -ge 2 ] || die "missing arg for --extra-cmdline"; OPT_EXTRA_CMDLINE=$2; shift 2 ;;
+	--root-uuid=*) OPT_ROOT_UUID=${1#*=}; shift ;;
+	--root-uuid) [ $# -ge 2 ] || die "missing arg for --root-uuid"; OPT_ROOT_UUID=$2; shift 2 ;;
+	--root-fstype=*) OPT_ROOT_FSTYPE=${1#*=}; shift ;;
+	--root-fstype) [ $# -ge 2 ] || die "missing arg for --root-fstype"; OPT_ROOT_FSTYPE=$2; shift 2 ;;
+	--no-nvram) OPT_NO_NVRAM=1; shift ;;
+	*) die "unknown option: $1" ;;
+	esac
+done
+
+ROOT_ABS=$(cd -- "$OPT_ROOT" && pwd -P) || die "invalid --root: $OPT_ROOT"
+if [ "$ROOT_ABS" = "/" ]; then ROOT_PFX=""; else ROOT_PFX=$ROOT_ABS; fi
+
+if [ "$SUBCMD" = "mkinitramfs" ]; then
+	[ -n "$OPT_OUTPUT" ] || OPT_OUTPUT="${ROOT_PFX}/boot/initramfs-curve.img"
+	build_initramfs "$ROOT_PFX" "$OPT_OUTPUT"
+	note "generated initramfs: $OPT_OUTPUT"
+	exit 0
+fi
+
+[ "$SUBCMD" = "install" ] || die "unknown subcommand: $SUBCMD (expected install or mkinitramfs)"
+[ -n "$OPT_MODE" ] || die "specify --efi-directory=<dir> or --bios <disk>"
+
+KERNEL_PATH=$(find_kernel "$ROOT_PFX")
+KERNEL_BASE=$(basename "$KERNEL_PATH")
+INITRD_NAME="initramfs-${KERNEL_BASE#vmlinuz-}.img"
+INITRD_BOOT="${ROOT_PFX}/boot/${INITRD_NAME}"
+
+# Detect root UUID and fstype
+ROOT_UUID=$OPT_ROOT_UUID
+ROOT_FS=$OPT_ROOT_FSTYPE
+if [ -z "$ROOT_UUID" ] || [ -z "$ROOT_FS" ]; then
+	if detect_mount_info "$ROOT_ABS"; then
+		[ -n "$ROOT_FS" ] || ROOT_FS=$MOUNT_FS
+		if [ -z "$ROOT_UUID" ] && command -v blkid >/dev/null 2>&1; then
+			ROOT_UUID=$(blkid -s UUID -o value "$MOUNT_DEV" 2>/dev/null | sed -n '1p' || true)
+		fi
+		[ -n "$ROOT_UUID" ] && ROOT_SPEC="UUID=$ROOT_UUID" || ROOT_SPEC="$MOUNT_DEV"
+	else
+		[ -n "$ROOT_UUID" ] && ROOT_SPEC="UUID=$ROOT_UUID" || die "could not detect root block device for $ROOT_ABS (pass --root-uuid=...)"
+	fi
+else
+	ROOT_SPEC="UUID=$ROOT_UUID"
+fi
+[ -n "$ROOT_FS" ] || ROOT_FS="kestrel"
+
+CMDLINE="root=${ROOT_SPEC} rootfstype=${ROOT_FS} rw"
+[ -n "$OPT_EXTRA_CMDLINE" ] && CMDLINE="${CMDLINE} ${OPT_EXTRA_CMDLINE}"
+
+note "building initramfs ${INITRD_BOOT} for ${ROOT_SPEC} (${ROOT_FS})"
+build_initramfs "$ROOT_PFX" "$INITRD_BOOT"
+
+LIMINE_SHARE="${ROOT_PFX}/usr/share/limine"
+[ -d "$LIMINE_SHARE" ] || LIMINE_SHARE="/usr/share/limine"
+
+if [ "$OPT_MODE" = "efi" ]; then
+	[ -d "$OPT_EFI_DIR" ] || die "EFI directory does not exist: $OPT_EFI_DIR"
+	[ -f "$LIMINE_SHARE/BOOTX64.EFI" ] || die "Limine BOOTX64.EFI not found in $LIMINE_SHARE (install limine)"
+
+	EFI_SUB="${OPT_EFI_DIR%/}/EFI/${OPT_BOOT_ID}"
+	mkdir -p "$EFI_SUB"
+	cp -f "$LIMINE_SHARE/BOOTX64.EFI" "$EFI_SUB/BOOTX64.EFI"
+	cp -f "$KERNEL_PATH" "$EFI_SUB/$KERNEL_BASE"
+	cp -f "$INITRD_BOOT" "$EFI_SUB/$INITRD_NAME"
+
+	cat > "$EFI_SUB/limine.conf" <<EOF
+timeout: 3
+
+/Curve Linux (${KERNEL_BASE})
+    protocol: linux
+    path: boot():/EFI/${OPT_BOOT_ID}/${KERNEL_BASE}
+    module_path: boot():/EFI/${OPT_BOOT_ID}/${INITRD_NAME}
+    cmdline: ${CMDLINE}
+EOF
+	note "installed UEFI Limine files to $EFI_SUB"
+
+	if [ "$OPT_NO_NVRAM" -eq 0 ]; then
+		register_efi_nvram "$OPT_EFI_DIR" "/EFI/${OPT_BOOT_ID}/BOOTX64.EFI" "Curve Linux"
+	fi
+else
+	[ -n "$OPT_BIOS_DISK" ] || die "--bios requires a target disk path"
+	[ -f "$LIMINE_SHARE/limine-bios.sys" ] || die "Limine limine-bios.sys not found in $LIMINE_SHARE"
+	command -v limine >/dev/null 2>&1 || die "limine CLI not found in PATH"
+
+	BDIR="${OPT_BOOT_DIR%/}/limine"
+	mkdir -p "$BDIR"
+	cp -f "$LIMINE_SHARE/limine-bios.sys" "$BDIR/limine-bios.sys"
+	cat > "$BDIR/limine.conf" <<EOF
+timeout: 3
+
+/Curve Linux (${KERNEL_BASE})
+    protocol: linux
+    path: boot():/boot/${KERNEL_BASE}
+    module_path: boot():/boot/${INITRD_NAME}
+    cmdline: ${CMDLINE}
+EOF
+	limine bios-install "$OPT_BIOS_DISK"
+	note "installed BIOS Limine to $BDIR and $OPT_BIOS_DISK"
+fi
+
+exit 0

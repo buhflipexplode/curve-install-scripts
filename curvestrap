@@ -7,7 +7,7 @@
 set -eu
 
 PROG="curvestrap"
-VERSION="0.1.1"
+VERSION="0.2.0"
 
 DEFAULT_MIRROR='https://huggingface.co/datasets/buhflipexplode/curve-bin/resolve/main/packages/$arch'
 
@@ -15,6 +15,14 @@ BASE_CORE_PKGS="filesystem lovelibc curio oksh credere credere-awk credere-diff 
 runit runit-curve skalibs mdevd plugd repoc ca-certificates libcurl openssl \
 libarchive zlib zstd bzip2 xz lz4 expat ncurses libedit less mandoc iana-etc \
 tzdata libcap libuuid ext4tools orsync"
+
+BASE_DEVEL_PKGS="llvm clang lld compiler-rt libc++ libunwind cmake meson bmake \
+samurai byacc om4 flex slibtool pkgconf linux-api-headers python perl libelf \
+libffi bc file"
+
+GUI_CORE_PKGS="seatd mesa wlroots curvewm foot fuzzel yserver st dmenu \
+dejavu-fonts xkeyboard-config dhcpcd opendoas sudo mg grim slurp wlr-randr \
+xdg-utils"
 
 NL="
 "
@@ -57,7 +65,10 @@ Options:
   -V, --version  Display version information and exit
 
 If no packages are given, or if "base" is listed, the Curve core userland
-package set is selected.
+package set is selected. Group aliases:
+  base        Core Curve Linux userland
+  base-devel  LLVM/Clang/CMake/Meson/bmake/samurai build toolchain
+  gui         Wayland + yserver X11 desktop stack (alias: desktop)
 EOF
 }
 
@@ -509,7 +520,8 @@ else
 
 	raw_pkgs=""
 	for _arg in "$@"; do
-		if [ "$_arg" = "base" ]; then
+		case "$_arg" in
+		base)
 			raw_pkgs="${raw_pkgs} ${BASE_CORE_PKGS}"
 			if [ "$include_kfs" -eq 1 ]; then
 				raw_pkgs="${raw_pkgs} kestrelfs"
@@ -517,9 +529,27 @@ else
 			if [ "$include_cis" -eq 1 ]; then
 				raw_pkgs="${raw_pkgs} curve-install-scripts"
 			fi
-		else
+			;;
+		base-devel)
+			for _gp in $BASE_DEVEL_PKGS; do
+				if repoc --config "$host_conf" --root "$newroot" -b "$db_dir" \
+					-Si "$_gp" >/dev/null 2>&1; then
+					raw_pkgs="${raw_pkgs} ${_gp}"
+				fi
+			done
+			;;
+		gui|desktop)
+			for _gp in $GUI_CORE_PKGS; do
+				if repoc --config "$host_conf" --root "$newroot" -b "$db_dir" \
+					-Si "$_gp" >/dev/null 2>&1; then
+					raw_pkgs="${raw_pkgs} ${_gp}"
+				fi
+			done
+			;;
+		*)
 			raw_pkgs="${raw_pkgs} ${_arg}"
-		fi
+			;;
+		esac
 	done
 
 	has_fs=0

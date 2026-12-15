@@ -1,0 +1,64 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (C) 2026 by buhflipexplode <buhflipexplode@proton.me>
+#
+# sv-enable: enable runit services in /etc/runit/runsvdir/default (works live or in chroot).
+
+set -eu
+
+PROG="sv-enable"
+VERSION="0.2.0"
+
+die() { printf '%s: error: %s\n' "$PROG" "$*" >&2; exit 1; }
+
+usage() {
+	cat <<EOF
+usage: $PROG [-r <root>] [-l] <service>...
+
+Enable one or more runit services under <root>/etc/runit/runsvdir/default.
+EOF
+}
+
+ROOT_DIR="/"
+LIST_ONLY=0
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-h|--help) usage; exit 0 ;;
+	-V|--version) printf '%s %s\n' "$PROG" "$VERSION"; exit 0 ;;
+	-l|--list) LIST_ONLY=1; shift ;;
+	-r) [ $# -ge 2 ] || die "option -r requires a directory"; ROOT_DIR=$2; shift 2 ;;
+	-r?*) ROOT_DIR=${1#-r}; shift ;;
+	--) shift; break ;;
+	-*) die "unknown option: $1" ;;
+	*) break ;;
+	esac
+done
+
+ROOT_ABS=$(cd -- "$ROOT_DIR" && pwd -P) || die "cannot access root: $ROOT_DIR"
+if [ "$ROOT_ABS" = "/" ]; then PFX=""; else PFX=$ROOT_ABS; fi
+
+SV_SRC="${PFX}/etc/sv"
+SV_DEF="${PFX}/etc/runit/runsvdir/default"
+
+if [ "$LIST_ONLY" -eq 1 ]; then
+	if [ -d "$SV_DEF" ]; then
+		for _e in "$SV_DEF"/*; do
+			[ -e "$_e" ] || [ -L "$_e" ] || continue
+			printf '%s\n' "${_e##*/}"
+		done
+	fi
+	exit 0
+fi
+
+[ $# -ge 1 ] || die "specify at least one service name (try --help)"
+mkdir -p "$SV_DEF"
+
+for _svc in "$@"; do
+	case "$_svc" in
+	*/*|""|.|..) die "invalid service name: $_svc" ;;
+	esac
+	[ -x "${SV_SRC}/${_svc}/run" ] || die "service not found or missing executable run script: ${SV_SRC}/${_svc}/run"
+	ln -snf "/etc/sv/${_svc}" "${SV_DEF}/${_svc}"
+	printf 'enabled %s\n' "$_svc"
+done
