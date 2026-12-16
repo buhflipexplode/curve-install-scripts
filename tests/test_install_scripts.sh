@@ -53,9 +53,9 @@ assert_not_contains() {
 
 for tool in curvestrap curve-chroot genfstab curve-boot mkinitramfs sv-enable sv-disable repoc-extra cfdisk; do
 	out=$("$REPO_DIR/$tool" --version)
-	assert_contains "$out" "$tool 0.4.1" "$tool --version"
+	assert_contains "$out" "$tool 0.5.0" "$tool --version"
 	out=$("$REPO_DIR/$tool" -V)
-	assert_contains "$out" "$tool 0.4.1" "$tool -V"
+	assert_contains "$out" "$tool 0.5.0" "$tool -V"
 	out=$("$REPO_DIR/$tool" --help)
 	assert_contains "$out" "usage: $tool" "$tool --help"
 	out=$("$REPO_DIR/$tool" -h)
@@ -708,8 +708,42 @@ while [ $# -gt 0 ]; do
 		esac
 		;;
 	-Si)
+		if [ $# -eq 1 ]; then
+			cat <<'EOSI'
+Name            : perl
+Provides        : None
+
+Name            : msgc
+Provides        : None
+
+Name            : libevent
+Provides        : libevent-2.1.so=7-64
+
+Name            : lovelibc
+Provides        : libc.so=libc.so-64
+
+Name            : libcurl
+Provides        : None
+
+Name            : expat
+Provides        : None
+
+Name            : openssl
+Provides        : None
+
+Name            : pcre2
+Provides        : None
+
+Name            : zlib
+Provides        : None
+
+Name            : linux
+Provides        : None
+EOSI
+			exit 0
+		fi
 		case "$2" in
-		perl|lovelibc|libcurl|expat|openssl|pcre2|zlib|linux) echo "Name : $2"; exit 0 ;;
+		perl|msgc|libevent|lovelibc|libcurl|expat|openssl|pcre2|zlib|linux) echo "Name : $2"; exit 0 ;;
 		*) exit 1 ;;
 		esac
 		;;
@@ -719,8 +753,23 @@ while [ $# -gt 0 ]; do
 		;;
 	-U)
 		grep -q "AllowLicense = \*" "$conf" || { echo "missing AllowLicense" >&2; exit 1; }
-		grep -q "LocalFileSigLevel = Never" "$conf" || { echo "missing LocalFileSigLevel" >&2; exit 1; }
-		printf 'REPOC_U %s\n' "$*" >> "$RE_LOG"
+		siglvl=$(awk -F= '/^[[:space:]]*LocalFileSigLevel[[:space:]]*=/{gsub(/^[[:space:]]+|[[:space:]]+$/,"",$2); print $2; exit}' "$conf")
+		[ -n "$siglvl" ] || { echo "missing LocalFileSigLevel" >&2; exit 1; }
+		shift
+		files=""
+		for a in "$@"; do
+			case "$a" in
+			-*) ;;
+			*)
+				files="$files $a"
+				if [ "$siglvl" = "Required" ]; then
+					[ -f "${a}.sig" ] || { echo "missing signature for $a" >&2; exit 1; }
+					grep -q "^VALID_SIG$" "${a}.sig" || { echo "invalid signature for $a" >&2; exit 1; }
+				fi
+				;;
+			esac
+		done
+		printf 'REPOC_U SIG=%s%s\n' "$siglvl" "$files" >> "$RE_LOG"
 		exit 0
 		;;
 	*) shift ;;
@@ -750,11 +799,13 @@ desc=$(awk -F= '/^pkgdesc=/{gsub(/^'\''|'\''$/,"",$2); print $2}' "$dir/PKGBUILD
 lic=$(awk -F= '/^license=/{gsub(/^'\''|'\''$/,"",$2); print $2}' "$dir/PKGBUILD")
 deps=$(awk -F= '/^depends=/{gsub(/^'\''|'\''$/,"",$2); print $2}' "$dir/PKGBUILD")
 mdeps=$(awk -F= '/^makedepends=/{gsub(/^'\''|'\''$/,"",$2); print $2}' "$dir/PKGBUILD")
+provs=$(awk -F= '/^provides=/{gsub(/^'\''|'\''$/,"",$2); print $2}' "$dir/PKGBUILD")
 case "$mode" in
 srcinfo)
 	printf 'pkgbase = %s\n\tpkgdesc = %s\n\tpkgver = %s\n\tpkgrel = %s\n\tarch = x86_64\n\tlicense = %s\n' "$pkg" "$desc" "$ver" "$rel" "$lic"
 	for d in $deps; do printf '\tdepends = %s\n' "$d"; done
 	for m in $mdeps; do printf '\tmakedepends = %s\n' "$m"; done
+	for p in $provs; do printf '\tprovides = %s\n' "$p"; done
 	;;
 pkglist)
 	printf '%s-%s-%s-x86_64.pkg.tar.zst\n' "$pkg" "$ver" "$rel"
@@ -775,28 +826,29 @@ export RE_LOG
 : > "$RE_LOG"
 
 PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \
-	"$REPO_DIR/repoc-extra" -C "$RE_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" sync >/dev/null 2>&1
+	"$REPO_DIR/repoc-extra" -C "$RE_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" --no-bin sync >/dev/null 2>&1
 [ -f "$RE_CACHE/index.tsv" ] && pass "repoc-extra sync fetches index.tsv" || fail "repoc-extra sync fetches index.tsv"
 
-re_list=$(PATH="$RE_BIN:$PATH" "$REPO_DIR/repoc-extra" -C "$RE_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" list)
+re_list=$(PATH="$RE_BIN:$PATH" "$REPO_DIR/repoc-extra" -C "$RE_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" --no-bin list)
 assert_contains "$re_list" "git" "repoc-extra list shows git"
 assert_contains "$re_list" "nvidia-open" "repoc-extra list shows nvidia-open"
 
-re_search=$(PATH="$RE_BIN:$PATH" "$REPO_DIR/repoc-extra" -C "$RE_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" search NVIDIA)
+re_search=$(PATH="$RE_BIN:$PATH" "$REPO_DIR/repoc-extra" -C "$RE_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" --no-bin search NVIDIA)
 assert_contains "$re_search" "nvidia-open" "repoc-extra search is case-insensitive"
 assert_contains "$re_search" "nvidia-utils" "repoc-extra search finds nvidia-utils"
 assert_not_contains "$re_search" "git" "repoc-extra search filters non-matches"
 
-re_info=$(PATH="$RE_BIN:$PATH" "$REPO_DIR/repoc-extra" -C "$RE_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" info git)
+re_info=$(PATH="$RE_BIN:$PATH" "$REPO_DIR/repoc-extra" -C "$RE_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" --no-bin info git)
 assert_contains "$re_info" "Name            : git" "repoc-extra info prints package name"
 assert_contains "$re_info" "Make Depends    : perl gmake" "repoc-extra info prints makedepends"
 
 PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \
-	"$REPO_DIR/repoc-extra" -C "$RE_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" install --noconfirm git >/dev/null 2>&1
+	"$REPO_DIR/repoc-extra" -C "$RE_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" --no-bin install --noconfirm git >/dev/null 2>&1
 re_log_git=$(cat "$RE_LOG")
-assert_contains "$re_log_git" "REPOC_S -S --needed --noconfirm perl" "repoc-extra install installs missing core makedepends"
-assert_contains "$re_log_git" "BUILD gmake" "repoc-extra install builds extra dep gmake"
-assert_contains "$re_log_git" "BUILD git" "repoc-extra install builds target git"
+assert_contains "$re_log_git" "REPOC_S -S --needed --noconfirm perl" "repoc-extra install --no-bin installs missing core makedepends"
+assert_contains "$re_log_git" "BUILD gmake" "repoc-extra install --no-bin builds extra dep gmake"
+assert_contains "$re_log_git" "BUILD git" "repoc-extra install --no-bin builds target git"
+assert_contains "$re_log_git" "REPOC_U SIG=Never" "repoc-extra source install uses LocalFileSigLevel = Never"
 _gmake_ln=$(grep -n "^BUILD gmake$" "$RE_LOG" | cut -d: -f1)
 _git_ln=$(grep -n "^BUILD git$" "$RE_LOG" | cut -d: -f1)
 [ -n "$_gmake_ln" ] && [ -n "$_git_ln" ] && [ "$_gmake_ln" -lt "$_git_ln" ] && \
@@ -805,7 +857,7 @@ _git_ln=$(grep -n "^BUILD git$" "$RE_LOG" | cut -d: -f1)
 
 : > "$RE_LOG"
 PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \
-	"$REPO_DIR/repoc-extra" -C "$RE_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" install --noconfirm nvidia >/dev/null 2>&1
+	"$REPO_DIR/repoc-extra" -C "$RE_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" --no-bin install --noconfirm nvidia >/dev/null 2>&1
 [ -f "$RE_CACHE/extra/nvidia-open/nvidia-open.install" ] && \
 	pass "repoc-extra fetches sibling .install scriptlet" || \
 	fail "repoc-extra fetches sibling .install scriptlet"
@@ -820,13 +872,203 @@ _nset_ln=$(grep -n "^BUILD nvidia-settings$" "$RE_LOG" | cut -d: -f1)
 
 : > "$RE_LOG"
 re_bld=$(PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \
-	"$REPO_DIR/repoc-extra" -C "$RE_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" build gmake)
+	"$REPO_DIR/repoc-extra" -C "$RE_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" --no-bin build gmake)
 assert_contains "$re_bld" "gmake-4.4.1-1-x86_64.pkg.tar.zst" "repoc-extra build outputs package path"
 assert_not_contains "$(cat "$RE_LOG")" "REPOC_U" "repoc-extra build does not invoke repoc -U"
 
+# ---- 8b. repoc-extra signed extra-bin fast-path, fallback, and recursive makedepends ----
+
+RE_BIN_REPO="$TMP/re-extra-bin"
+RE_BIN_CACHE="$TMP/re-bin-cache"
+mkdir -p "$RE_BIN_REPO/packages/x86_64" \
+	"$RE_REPO/perl-xml-parser" "$RE_REPO/intltool" "$RE_REPO/libxfce4ui" "$RE_REPO/thunar"
+
+cat > "$RE_REPO/perl-xml-parser/PKGBUILD" <<'EOF'
+pkgname=perl-xml-parser
+pkgver=2.47
+pkgrel=1
+pkgdesc='XML parser for Perl'
+url='https://metacpan.org/'
+arch='x86_64'
+license='GPL-1.0-or-later'
+depends='lovelibc perl expat'
+makedepends='gmake'
+provides='perl-xml-virtual'
+EOF
+
+cat > "$RE_REPO/intltool/PKGBUILD" <<'EOF'
+pkgname=intltool
+pkgver=0.51.0
+pkgrel=1
+pkgdesc='Internationalization tools'
+url='https://freedesktop.org/'
+arch='any'
+license='GPL-2.0-or-later'
+depends='perl perl-xml-virtual'
+makedepends='gmake'
+EOF
+
+cat > "$RE_REPO/libxfce4ui/PKGBUILD" <<'EOF'
+pkgname=libxfce4ui
+pkgver=4.20.2
+pkgrel=2
+pkgdesc='Xfce widgets'
+url='https://xfce.org/'
+arch='x86_64'
+license='LGPL-2.0-or-later'
+depends='lovelibc'
+makedepends='gmake msgc intltool'
+EOF
+
+cat > "$RE_REPO/thunar/PKGBUILD" <<'EOF'
+pkgname=thunar
+pkgver=4.20.4
+pkgrel=3
+pkgdesc='Xfce file manager'
+url='https://xfce.org/'
+arch='x86_64'
+license='GPL-2.0-or-later'
+depends='lovelibc libxfce4ui'
+makedepends='gmake msgc'
+EOF
+
+{
+	printf 'perl-xml-parser\t2.47\t1\tGPL-1.0-or-later\tperl-xml-parser/PKGBUILD\t%s\n' "$(re_sha "$RE_REPO/perl-xml-parser/PKGBUILD")"
+	printf 'intltool\t0.51.0\t1\tGPL-2.0-or-later\tintltool/PKGBUILD\t%s\n' "$(re_sha "$RE_REPO/intltool/PKGBUILD")"
+	printf 'libxfce4ui\t4.20.2\t2\tLGPL-2.0-or-later\tlibxfce4ui/PKGBUILD\t%s\n' "$(re_sha "$RE_REPO/libxfce4ui/PKGBUILD")"
+	printf 'thunar\t4.20.4\t3\tGPL-2.0-or-later\tthunar/PKGBUILD\t%s\n' "$(re_sha "$RE_REPO/thunar/PKGBUILD")"
+} >> "$RE_REPO/index.tsv"
+
+# Create signed mock binary packages in extra-bin for git (with libevent soname dep) and libxfce4ui.
+printf 'FAKE_GIT_PKG' > "$RE_BIN_REPO/packages/x86_64/git-2.50.1-1-x86_64.pkg.tar.zst"
+printf 'VALID_SIG\n' > "$RE_BIN_REPO/packages/x86_64/git-2.50.1-1-x86_64.pkg.tar.zst.sig"
+printf 'FAKE_LIBXFCE4UI_PKG' > "$RE_BIN_REPO/packages/x86_64/libxfce4ui-4.20.2-2-x86_64.pkg.tar.zst"
+printf 'VALID_SIG\n' > "$RE_BIN_REPO/packages/x86_64/libxfce4ui-4.20.2-2-x86_64.pkg.tar.zst.sig"
+# Stale thunar version (4.20.4-2 vs index 4.20.4-3) to prove automatic fallback to source build!
+printf 'STALE_THUNAR_PKG' > "$RE_BIN_REPO/packages/x86_64/thunar-4.20.4-2-x86_64.pkg.tar.zst"
+printf 'VALID_SIG\n' > "$RE_BIN_REPO/packages/x86_64/thunar-4.20.4-2-x86_64.pkg.tar.zst.sig"
+
+{
+	printf 'pkgname\tpkgver\tpkgrel\tfilename\tsha256\tdepends\tprovides\n'
+	printf 'git\t2.50.1\t1\tgit-2.50.1-1-x86_64.pkg.tar.zst\t%s\tlovelibc libcurl expat openssl pcre2 zlib libevent-2.1.so=7-64\t\n' \
+		"$(re_sha "$RE_BIN_REPO/packages/x86_64/git-2.50.1-1-x86_64.pkg.tar.zst")"
+	printf 'libxfce4ui\t4.20.2\t2\tlibxfce4ui-4.20.2-2-x86_64.pkg.tar.zst\t%s\tlovelibc\tlibxfce4ui-2.so=0-64\n' \
+		"$(re_sha "$RE_BIN_REPO/packages/x86_64/libxfce4ui-4.20.2-2-x86_64.pkg.tar.zst")"
+	printf 'thunar\t4.20.4\t2\tthunar-4.20.4-2-x86_64.pkg.tar.zst\t%s\tlovelibc libxfce4ui\t\n' \
+		"$(re_sha "$RE_BIN_REPO/packages/x86_64/thunar-4.20.4-2-x86_64.pkg.tar.zst")"
+} > "$RE_BIN_REPO/packages/x86_64/manifest.tsv"
+
+# Sync fetches both index.tsv and extra-bin-manifest.tsv
+PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \
+	"$REPO_DIR/repoc-extra" -C "$RE_BIN_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" --bin-url "file://$RE_BIN_REPO" sync >/dev/null 2>&1
+[ -f "$RE_BIN_CACHE/extra-bin-manifest.tsv" ] && \
+	pass "repoc-extra sync fetches extra-bin manifest.tsv" || \
+	fail "repoc-extra sync fetches extra-bin manifest.tsv"
+
+re_binfo=$(PATH="$RE_BIN:$PATH" "$REPO_DIR/repoc-extra" -C "$RE_BIN_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" --bin-url "file://$RE_BIN_REPO" info git)
+assert_contains "$re_binfo" "Prebuilt Binary : yes (git-2.50.1-1-x86_64.pkg.tar.zst)" "repoc-extra info reports prebuilt binary availability"
+
+# 1) Signed extra-bin fast-path: downloads binary + sig, resolves core soname dep (libevent), skips makedepends (perl/gmake), enforces LocalFileSigLevel = Required
+: > "$RE_LOG"
+PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \
+	"$REPO_DIR/repoc-extra" -C "$RE_BIN_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" --bin-url "file://$RE_BIN_REPO" install --noconfirm git >/dev/null 2>&1
+re_bin_log=$(cat "$RE_LOG")
+assert_contains "$re_bin_log" "REPOC_S -S --needed --noconfirm libevent" "repoc-extra extra-bin resolves core soname dep libevent-2.1.so=7-64 -> libevent"
+assert_contains "$re_bin_log" "REPOC_U SIG=Required $RE_BIN_CACHE/binpkg/git-2.50.1-1-x86_64.pkg.tar.zst" "repoc-extra extra-bin installs with LocalFileSigLevel = Required"
+assert_not_contains "$re_bin_log" "BUILD" "repoc-extra extra-bin fast-path does not compile from source"
+assert_not_contains "$re_bin_log" "perl" "repoc-extra extra-bin fast-path skips build-only makedepends"
+
+# 2) Explicit --build / -B forces source compilation even when extra-bin has matching signed binary
+: > "$RE_LOG"
+PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \
+	"$REPO_DIR/repoc-extra" -C "$RE_BIN_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" --bin-url "file://$RE_BIN_REPO" install -B --noconfirm git >/dev/null 2>&1
+re_b_log=$(cat "$RE_LOG")
+assert_contains "$re_b_log" "BUILD gmake" "repoc-extra -B forces source build of makedepends"
+assert_contains "$re_b_log" "BUILD git" "repoc-extra -B forces source build of target"
+assert_not_contains "$re_b_log" "SIG=Required" "repoc-extra -B uses LocalFileSigLevel = Never for locally compiled packages"
+
+# 3) Mixed install: stale thunar in manifest falls back to source build while matching libxfce4ui installs from extra-bin!
+: > "$RE_LOG"
+PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \
+	"$REPO_DIR/repoc-extra" -C "$RE_BIN_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" --bin-url "file://$RE_BIN_REPO" install --noconfirm thunar >/dev/null 2>&1
+re_mix_log=$(cat "$RE_LOG")
+assert_contains "$re_mix_log" "REPOC_U SIG=Required $RE_BIN_CACHE/binpkg/libxfce4ui-4.20.2-2-x86_64.pkg.tar.zst" "repoc-extra mixed install uses signed extra-bin for matching dep libxfce4ui"
+assert_contains "$re_mix_log" "BUILD gmake" "repoc-extra mixed install builds source makedepend gmake for fallback target"
+assert_contains "$re_mix_log" "BUILD thunar" "repoc-extra mixed install falls back to source build for version-mismatched thunar"
+assert_contains "$re_mix_log" "REPOC_U SIG=Never $RE_BIN_CACHE/pkg/thunar-4.20.4-3-x86_64.pkg.tar.zst" "repoc-extra mixed install uses LocalFileSigLevel = Never for compiled thunar"
+
+# 4) Recursive makedepends + virtual provides topo sort under --build:
+# thunar -> depends libxfce4ui -> makedepends intltool -> depends perl-xml-virtual (provided by perl-xml-parser) -> makedepends gmake
+# Register perl-xml-virtual in manifest provides so virtual resolution works across the full chain.
+printf 'perl-xml-parser\t2.47\t1\tperl-xml-parser-2.47-1-x86_64.pkg.tar.zst\t0000\tlovelibc perl expat\tperl-xml-virtual\n' >> "$RE_BIN_CACHE/extra-bin-manifest.tsv"
+: > "$RE_LOG"
+PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \
+	"$REPO_DIR/repoc-extra" -C "$RE_BIN_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" install --build --noconfirm thunar >/dev/null 2>&1
+re_rec_log=$(cat "$RE_LOG")
+assert_contains "$re_rec_log" "msgc" "repoc-extra recursive --build pulls core makedep msgc"
+_l_gmake=$(grep -n "^BUILD gmake$" "$RE_LOG" | cut -d: -f1)
+_l_pxml=$(grep -n "^BUILD perl-xml-parser$" "$RE_LOG" | cut -d: -f1)
+_l_intl=$(grep -n "^BUILD intltool$" "$RE_LOG" | cut -d: -f1)
+_l_xui=$(grep -n "^BUILD libxfce4ui$" "$RE_LOG" | cut -d: -f1)
+_l_thu=$(grep -n "^BUILD thunar$" "$RE_LOG" | cut -d: -f1)
+[ -n "$_l_gmake" ] && [ -n "$_l_pxml" ] && [ -n "$_l_intl" ] && [ -n "$_l_xui" ] && [ -n "$_l_thu" ] && \
+	[ "$_l_gmake" -lt "$_l_pxml" ] && [ "$_l_pxml" -lt "$_l_intl" ] && [ "$_l_intl" -lt "$_l_xui" ] && [ "$_l_xui" -lt "$_l_thu" ] && \
+	pass "repoc-extra --build recursively resolves makedepends + virtual provides in exact topological order" || \
+	fail "repoc-extra --build recursively resolves makedepends + virtual provides in exact topological order"
+
+# 5) Bad signature in extra-bin MUST fail hard (never downgrade to unsigned or source build)
+rm -f "$RE_BIN_CACHE/binpkg/git-2.50.1-1-x86_64.pkg.tar.zst"*
+printf 'BAD_SIG\n' > "$RE_BIN_REPO/packages/x86_64/git-2.50.1-1-x86_64.pkg.tar.zst.sig"
+if PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \
+	"$REPO_DIR/repoc-extra" -C "$RE_BIN_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" --bin-url "file://$RE_BIN_REPO" install --noconfirm git >/dev/null 2>&1; then
+	fail "repoc-extra rejects extra-bin package with invalid signature"
+else
+	pass "repoc-extra rejects extra-bin package with invalid signature"
+fi
+
+# 6) Tampered SHA-256 in extra-bin MUST fail hard
+printf 'VALID_SIG\n' > "$RE_BIN_REPO/packages/x86_64/git-2.50.1-1-x86_64.pkg.tar.zst.sig"
+printf 'TAMPERED_GIT_PKG' > "$RE_BIN_REPO/packages/x86_64/git-2.50.1-1-x86_64.pkg.tar.zst"
+rm -f "$RE_BIN_CACHE/binpkg/git-2.50.1-1-x86_64.pkg.tar.zst"*
+if PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \
+	"$REPO_DIR/repoc-extra" -C "$RE_BIN_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" --bin-url "file://$RE_BIN_REPO" install --noconfirm git >/dev/null 2>&1; then
+	fail "repoc-extra rejects extra-bin package with SHA-256 mismatch"
+else
+	pass "repoc-extra rejects extra-bin package with SHA-256 mismatch"
+fi
+
+# 7) extra.db fallback when manifest.tsv is absent
+RE_DB_REPO="$TMP/re-db-bin"
+RE_DB_CACHE="$TMP/re-db-cache"
+mkdir -p "$RE_DB_REPO/packages/x86_64" "$TMP/dbbuild/git-2.50.1-1"
+printf 'FAKE_GIT_DB_PKG' > "$RE_DB_REPO/packages/x86_64/git-2.50.1-1-x86_64.pkg.tar.zst"
+printf 'VALID_SIG\n' > "$RE_DB_REPO/packages/x86_64/git-2.50.1-1-x86_64.pkg.tar.zst.sig"
+cat > "$TMP/dbbuild/git-2.50.1-1/desc" <<EOF
+%FILENAME%
+git-2.50.1-1-x86_64.pkg.tar.zst
+
+%NAME%
+git
+
+%VERSION%
+2.50.1-1
+
+%SHA256SUM%
+$(re_sha "$RE_DB_REPO/packages/x86_64/git-2.50.1-1-x86_64.pkg.tar.zst")
+
+%DEPENDS%
+lovelibc
+libcurl
+EOF
+tar -cf "$RE_DB_REPO/packages/x86_64/extra.db" -C "$TMP/dbbuild" git-2.50.1-1/desc
+: > "$RE_LOG"
+PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \
+	"$REPO_DIR/repoc-extra" -C "$RE_DB_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" --bin-url "file://$RE_DB_REPO" install --noconfirm git >/dev/null 2>&1
+assert_contains "$(cat "$RE_LOG")" "REPOC_U SIG=Required $RE_DB_CACHE/binpkg/git-2.50.1-1-x86_64.pkg.tar.zst" "repoc-extra falls back to extra.db when manifest.tsv is absent"
+
 rm -rf "$RE_CACHE/extra/gmake"
 printf '# tampered\n' >> "$RE_REPO/gmake/PKGBUILD"
-if PATH="$RE_BIN:$PATH" "$REPO_DIR/repoc-extra" -C "$RE_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" info gmake >/dev/null 2>&1; then
+if PATH="$RE_BIN:$PATH" "$REPO_DIR/repoc-extra" -C "$RE_CACHE" -c "$RE_CONF" -u "file://$RE_REPO" --no-bin info gmake >/dev/null 2>&1; then
 	fail "repoc-extra rejects PKGBUILD with SHA-256 mismatch"
 else
 	pass "repoc-extra rejects PKGBUILD with SHA-256 mismatch"

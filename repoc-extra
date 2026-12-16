@@ -3,25 +3,37 @@
 # Copyright (C) 2026 by buhflipexplode <buhflipexplode@proton.me>
 #
 # repoc-extra: sync, search, inspect, build, and install Curve Linux extra
-# source recipes via HTTPS without requiring git or Podman.
+# packages using signed prebuilt binaries from extra-bin with automatic
+# fallback to source recipes via HTTPS (without requiring git or Podman).
 
 set -eu
 
 PROG="repoc-extra"
-VERSION="0.4.1"
+VERSION="0.5.0"
 
 DEFAULT_URL="https://huggingface.co/datasets/buhflipexplode/extra"
+DEFAULT_BIN_URL="https://huggingface.co/datasets/buhflipexplode/extra-bin"
 SYS_CACHE="/var/cache/repoc/extra"
 DEFAULT_CONF="/etc/repoc.conf"
 
 REPO_URL="${REPOC_EXTRA_URL:-$DEFAULT_URL}"
+BIN_URL="${REPOC_EXTRA_BIN_URL:-$DEFAULT_BIN_URL}"
+BIN_URL_OVERRIDE=0
+[ -n "${REPOC_EXTRA_BIN_URL:-}" ] && BIN_URL_OVERRIDE=1
 CACHE_OVERRIDE="${REPOC_EXTRA_CACHE:-}"
 REPOC_CONF="${REPOC_EXTRA_CONF:-$DEFAULT_CONF}"
 FORCE=0
 NOCONFIRM=0
 NOCHECK=0
+BUILD_FROM_SOURCE=0
+NO_BIN=0
 
 WORK_TMP=""
+BIN_MANIFEST=""
+INSTALL_CONF=""
+INSTALL_BIN_CONF=""
+BUILD_CONF=""
+REPOC_ARCH="x86_64"
 
 warn() {
 	printf '%s: warning: %s\n' "$PROG" "$*" >&2
@@ -54,26 +66,30 @@ trap 'cleanup; trap - TERM; kill -TERM $$' TERM
 
 usage() {
 	cat <<EOF
-usage: $PROG [-hVfy] [-C <dir>] [-c <conf>] [-u <url>] [--noconfirm] [--nocheck] <command> [<args>...]
+usage: $PROG [-hVfyB] [-C <dir>] [-c <conf>] [-u <url>] [--bin-url <url>] [--build] [--no-bin] [--noconfirm] [--nocheck] <command> [<args>...]
 
-Manage Curve Linux extra source recipes without requiring git or Podman.
+Manage Curve Linux extra packages using signed prebuilt binaries (extra-bin)
+with seamless fallback to source recipes without requiring git or Podman.
 
 Commands:
-  sync                  Fetch the extra repository index via HTTPS
+  sync                  Fetch extra recipe index and extra-bin manifest via HTTPS
   list                  List all available extra recipes
   search <pattern>...   Search extra recipes by name, version, or license
-  info <pkg>...         Show recipe metadata and dependencies
-  build <pkg>...        Fetch and build extra recipes locally
-  install <pkg>...      Resolve dependencies, build, and install extra recipes
+  info <pkg>...         Show recipe metadata, binary status, and dependencies
+  build <pkg>...        Fetch and compile extra recipes from source locally
+  install <pkg>...      Install signed prebuilt extra binaries (or compile from source)
 
 Meta-aliases:
   nvidia                Expands to: nvidia-open nvidia-modprobe nvidia-utils nvidia-settings
 
 Options:
-  -C, --cache <dir>     Override recipe cache directory
+  -B, --build           Compile from source recipes instead of using extra-bin binaries
+  --no-bin              Disable prebuilt binary lookup from extra-bin
+  --bin-url <url>       Override extra-bin prebuilt binary repository URL
+  -C, --cache <dir>     Override recipe and package cache directory
   -c, --config <file>   Override repoc configuration file (default: /etc/repoc.conf)
-  -u, --url <url>       Override extra repository URL
-  -f, --force           Rebuild even if the package is already up to date
+  -u, --url <url>       Override extra source recipe repository URL
+  -f, --force           Reinstall/rebuild even if the package is already up to date
   -y, --noconfirm       Pass --noconfirm to repoc during installation
   --nocheck             Skip PKGBUILD check() phase during repoc-build
   -h, --help            Display this usage summary and exit
@@ -136,6 +152,23 @@ pick_read_cache() {
 	pick_write_cache
 }
 
+detect_arch() {
+	_da_a="x86_64"
+	if [ -r "$REPOC_CONF" ]; then
+		_da_ca=$(awk -F '=' '
+			/^[[:space:]]*\[options\][[:space:]]*$/ { in_opt = 1; next }
+			/^[[:space:]]*\[.*\][[:space:]]*$/ { in_opt = 0; next }
+			in_opt && /^[[:space:]]*Architecture[[:space:]]*=/ {
+				v = $2
+				gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+				if (v != "" && v != "auto") { print v; exit }
+			}
+		' "$REPOC_CONF")
+		[ -n "$_da_ca" ] && _da_a=$_da_ca
+	fi
+	printf '%s\n' "$_da_a"
+}
+
 sha256_file() {
 	if command -v sha256sum >/dev/null 2>&1; then
 		sha256sum "$1" | awk '{print $1}'
@@ -146,36 +179,44 @@ sha256_file() {
 	fi
 }
 
-fetch_rel() {
-	_rel=$1
-	_dest=$2
-	_base=${REPO_URL%/}
+fetch_from_base() {
+	_fb_base=${1%/}
+	_fb_rel=$2
+	_fb_dest=$3
 
-	case "$_base" in
+	case "$_fb_base" in
 	file://*)
-		_lroot=${_base#file://}
-		if [ -f "$_lroot/resolve/main/$_rel" ]; then
-			cp "$_lroot/resolve/main/$_rel" "$_dest"
-		elif [ -f "$_lroot/$_rel" ]; then
-			cp "$_lroot/$_rel" "$_dest"
+		_fb_lroot=${_fb_base#file://}
+		if [ -f "$_fb_lroot/resolve/main/$_fb_rel" ]; then
+			cp "$_fb_lroot/resolve/main/$_fb_rel" "$_fb_dest"
+		elif [ -f "$_fb_lroot/$_fb_rel" ]; then
+			cp "$_fb_lroot/$_fb_rel" "$_fb_dest"
 		else
 			return 1
 		fi
 		;;
 	/*)
-		if [ -f "$_base/resolve/main/$_rel" ]; then
-			cp "$_base/resolve/main/$_rel" "$_dest"
-		elif [ -f "$_base/$_rel" ]; then
-			cp "$_base/$_rel" "$_dest"
+		if [ -f "$_fb_base/resolve/main/$_fb_rel" ]; then
+			cp "$_fb_base/resolve/main/$_fb_rel" "$_fb_dest"
+		elif [ -f "$_fb_base/$_fb_rel" ]; then
+			cp "$_fb_base/$_fb_rel" "$_fb_dest"
 		else
 			return 1
 		fi
 		;;
 	*)
-		command -v curl >/dev/null 2>&1 || die "curl is required to fetch extra recipes"
-		curl -fsSL --retry 3 --connect-timeout 15 -o "$_dest" "$_base/resolve/main/$_rel"
+		command -v curl >/dev/null 2>&1 || die "curl is required to fetch extra files"
+		curl -fsSL --retry 3 --connect-timeout 15 -o "$_fb_dest" "$_fb_base/resolve/main/$_fb_rel"
 		;;
 	esac
+}
+
+fetch_rel() {
+	fetch_from_base "$REPO_URL" "$1" "$2"
+}
+
+fetch_bin_rel() {
+	fetch_from_base "$BIN_URL" "$1" "$2"
 }
 
 ensure_work_tmp() {
@@ -240,22 +281,134 @@ expand_aliases() {
 	done
 }
 
-do_sync() {
-	_cache=$(pick_write_cache)
-	mkdir -p "$_cache"
-	chmod 0755 "$_cache" 2>/dev/null || true
+# Convert an extra.db tar.zst/tar archive into 7-column manifest.tsv format.
+db_to_manifest() {
+	_dbfile=$1
+	_out=$2
+	_extract_cmd=""
+	if command -v bsdtar >/dev/null 2>&1; then
+		_extract_cmd="bsdtar -xOf"
+	elif command -v zstd >/dev/null 2>&1; then
+		_extract_cmd="zstd_tar"
+	elif command -v tar >/dev/null 2>&1; then
+		_extract_cmd="tar -xOf"
+	else
+		return 1
+	fi
+
+	{
+		if [ "$_extract_cmd" = "zstd_tar" ]; then
+			zstd -dc "$_dbfile" 2>/dev/null | tar -xO 2>/dev/null || tar -xOf "$_dbfile" 2>/dev/null
+		elif [ "$_extract_cmd" = "bsdtar -xOf" ]; then
+			bsdtar -xOf "$_dbfile" 2>/dev/null
+		else
+			tar -xOf "$_dbfile" 2>/dev/null
+		fi
+	} | awk '
+		function flush() {
+			if (name != "" && ver != "" && fname != "" && sha != "") {
+				pver = ver
+				prel = "1"
+				# Split on last hyphen into pkgver and pkgrel
+				n = split(ver, parts, "-")
+				if (n >= 2) {
+					prel = parts[n]
+					pver = parts[1]
+					for (i = 2; i < n; i++) pver = pver "-" parts[i]
+				}
+				printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", name, pver, prel, fname, sha, deps, provs
+			}
+			name = ""; ver = ""; fname = ""; sha = ""; deps = ""; provs = ""
+		}
+		BEGIN {
+			print "pkgname\tpkgver\tpkgrel\tfilename\tsha256\tdepends\tprovides"
+			sect = ""
+		}
+		/^%[A-Z0-9_]+%$/ {
+			if (($0 == "%FILENAME%" && fname != "") || ($0 == "%NAME%" && name != "")) {
+				flush()
+			}
+			sect = $0
+			next
+		}
+		/^[[:space:]]*$/ {
+			sect = ""
+			next
+		}
+		{
+			if (sect == "%FILENAME%") fname = $0
+			else if (sect == "%NAME%") name = $0
+			else if (sect == "%VERSION%") ver = $0
+			else if (sect == "%SHA256SUM%") sha = $0
+			else if (sect == "%DEPENDS%") deps = (deps == "" ? $0 : deps " " $0)
+			else if (sect == "%PROVIDES%") provs = (provs == "" ? $0 : provs " " $0)
+		}
+		END { flush() }
+	' > "$_out"
+}
+
+sync_bin_manifest_to() {
+	_sm_dest=$1
+	_sm_arch=$(detect_arch)
 	ensure_work_tmp
-	_tmpidx="$WORK_TMP/index.tsv.new"
-	fetch_rel "index.tsv" "$_tmpidx" || die "failed to fetch index.tsv from $REPO_URL"
-	_hdr=$(head -n 1 "$_tmpidx" || true)
-	case "$_hdr" in
+	_sm_tmpman="$WORK_TMP/manifest.tsv.new"
+	if fetch_bin_rel "packages/$_sm_arch/manifest.tsv" "$_sm_tmpman" 2>/dev/null; then
+		_sm_hdr=$(head -n 1 "$_sm_tmpman" || true)
+		case "$_sm_hdr" in
+		"pkgname	pkgver	pkgrel	filename	sha256"*)
+			chmod 0644 "$_sm_tmpman"
+			mv "$_sm_tmpman" "$_sm_dest"
+			return 0
+			;;
+		*)
+			rm -f "$_sm_tmpman"
+			warn "fetched extra-bin manifest.tsv has unexpected header"
+			return 1
+			;;
+		esac
+	fi
+
+	_sm_tmpdb="$WORK_TMP/extra.db.new"
+	if fetch_bin_rel "packages/$_sm_arch/extra.db" "$_sm_tmpdb" 2>/dev/null || \
+	   fetch_bin_rel "packages/$_sm_arch/extra.db.tar.zst" "$_sm_tmpdb" 2>/dev/null; then
+		if db_to_manifest "$_sm_tmpdb" "$_sm_tmpman"; then
+			rm -f "$_sm_tmpdb"
+			chmod 0644 "$_sm_tmpman"
+			mv "$_sm_tmpman" "$_sm_dest"
+			return 0
+		fi
+		rm -f "$_sm_tmpdb" "$_sm_tmpman"
+	fi
+	return 1
+}
+
+do_sync() {
+	_ds_cache=$(pick_write_cache)
+	mkdir -p "$_ds_cache"
+	chmod 0755 "$_ds_cache" 2>/dev/null || true
+	ensure_work_tmp
+	_ds_tmpidx="$WORK_TMP/index.tsv.new"
+	fetch_rel "index.tsv" "$_ds_tmpidx" || die "failed to fetch index.tsv from $REPO_URL"
+	_ds_hdr=$(head -n 1 "$_ds_tmpidx" || true)
+	case "$_ds_hdr" in
 	"pkgbase	pkgver	pkgrel	license	path	pkgbuild_sha256"*) ;;
 	*) die "fetched index.tsv has unexpected header" ;;
 	esac
-	chmod 0644 "$_tmpidx"
-	mv "$_tmpidx" "$_cache/index.tsv"
-	_count=$(awk 'NR > 1 && NF >= 6 { n++ } END { print n + 0 }' "$_cache/index.tsv")
-	note "synced $_count recipes to $_cache/index.tsv"
+	chmod 0644 "$_ds_tmpidx"
+	mv "$_ds_tmpidx" "$_ds_cache/index.tsv"
+	_ds_count=$(awk 'NR > 1 && NF >= 6 { n++ } END { print n + 0 }' "$_ds_cache/index.tsv")
+	note "synced $_ds_count recipes to $_ds_cache/index.tsv"
+
+	if [ "$NO_BIN" -eq 0 ]; then
+		if sync_bin_manifest_to "$_ds_cache/extra-bin-manifest.tsv"; then
+			printf '%s\n' "${BIN_URL%/}" > "$_ds_cache/extra-bin-manifest.url"
+			chmod 0644 "$_ds_cache/extra-bin-manifest.url" 2>/dev/null || true
+			_ds_bcount=$(awk 'NR > 1 && NF >= 5 { n++ } END { print n + 0 }' "$_ds_cache/extra-bin-manifest.tsv")
+			note "synced $_ds_bcount prebuilt binary entries to $_ds_cache/extra-bin-manifest.tsv"
+		else
+			warn "could not fetch extra-bin manifest from $BIN_URL (will fall back to source builds)"
+		fi
+	fi
 }
 
 ensure_index() {
@@ -269,10 +422,62 @@ ensure_index() {
 	printf '%s/index.tsv\n' "$_rcache"
 }
 
+ensure_bin_manifest() {
+	if [ "$NO_BIN" -eq 1 ] || [ "$BUILD_FROM_SOURCE" -eq 1 ]; then
+		BIN_MANIFEST=""
+		return 0
+	fi
+	_rcache=$(pick_read_cache)
+	_wcache=$(pick_write_cache)
+	_cached_url=""
+	if [ -r "$_rcache/extra-bin-manifest.url" ]; then
+		_cached_url=$(cat "$_rcache/extra-bin-manifest.url" 2>/dev/null || true)
+	fi
+
+	# If --bin-url / REPOC_EXTRA_BIN_URL overrides the cached URL, fetch into WORK_TMP.
+	if [ "$BIN_URL_OVERRIDE" -eq 1 ] && [ "$_cached_url" != "${BIN_URL%/}" ]; then
+		ensure_work_tmp
+		if sync_bin_manifest_to "$WORK_TMP/extra-bin-manifest.tsv"; then
+			BIN_MANIFEST="$WORK_TMP/extra-bin-manifest.tsv"
+			return 0
+		fi
+		BIN_MANIFEST=""
+		return 0
+	fi
+
+	if [ -r "$_rcache/extra-bin-manifest.tsv" ]; then
+		BIN_MANIFEST="$_rcache/extra-bin-manifest.tsv"
+		return 0
+	fi
+
+	mkdir -p "$_wcache" 2>/dev/null || true
+	if [ -w "$_wcache" ] && sync_bin_manifest_to "$_wcache/extra-bin-manifest.tsv"; then
+		printf '%s\n' "${BIN_URL%/}" > "$_wcache/extra-bin-manifest.url" 2>/dev/null || true
+		BIN_MANIFEST="$_wcache/extra-bin-manifest.tsv"
+		return 0
+	fi
+
+	ensure_work_tmp
+	if sync_bin_manifest_to "$WORK_TMP/extra-bin-manifest.tsv"; then
+		BIN_MANIFEST="$WORK_TMP/extra-bin-manifest.tsv"
+		return 0
+	fi
+
+	BIN_MANIFEST=""
+	return 0
+}
+
 lookup_index_row() {
 	_idx=$1
 	_pkg=$2
 	awk -F '	' -v p="$_pkg" 'NR > 1 && $1 == p { print $0; found = 1; exit } END { exit (found ? 0 : 1) }' "$_idx"
+}
+
+lookup_bin_row() {
+	_man=$1
+	_pkg=$2
+	[ -n "$_man" ] && [ -r "$_man" ] || return 1
+	awk -F '	' -v p="$_pkg" 'NR > 1 && $1 == p { print $0; found = 1; exit } END { exit (found ? 0 : 1) }' "$_man"
 }
 
 write_repoc_confs() {
@@ -290,7 +495,9 @@ write_repoc_confs() {
 	fi
 	export JOBS="$_jobs"
 
+	REPOC_ARCH=$(detect_arch)
 	INSTALL_CONF="$WORK_TMP/install.conf"
+	INSTALL_BIN_CONF="$WORK_TMP/install-bin.conf"
 	BUILD_CONF="$WORK_TMP/build.conf"
 
 	if [ -r "$REPOC_CONF" ]; then
@@ -321,6 +528,34 @@ write_repoc_confs() {
 				}
 			}
 		' "$REPOC_CONF" > "$INSTALL_CONF"
+
+		awk '
+			BEGIN { sect = ""; injected = 0 }
+			/^[[:space:]]*\[options\][[:space:]]*$/ {
+				sect = "options"
+				print
+				print "AllowLicense = *"
+				print "LocalFileSigLevel = Required"
+				injected = 1
+				next
+			}
+			/^[[:space:]]*\[.*\][[:space:]]*$/ {
+				sect = "other"
+				print
+				next
+			}
+			sect == "options" && /^[[:space:]]*(LocalFileSigLevel|AllowLicense)[[:space:]]*=/ {
+				next
+			}
+			{ print }
+			END {
+				if (!injected) {
+					print "[options]"
+					print "AllowLicense = *"
+					print "LocalFileSigLevel = Required"
+				}
+			}
+		' "$REPOC_CONF" > "$INSTALL_BIN_CONF"
 
 		awk -v pkgd="$_pkgdest" -v srcd="$_srcdest" -v bdir="$_builddir" -v jobs="$_jobs" '
 			BEGIN { sect = ""; injected = 0 }
@@ -372,9 +607,19 @@ RootDir = /
 DBPath = /var/lib/repoc
 CacheDir = /var/cache/repoc/pkg
 PolicyFile = /usr/share/repoc/license-policy.conf
-Architecture = x86_64
+Architecture = $REPOC_ARCH
 AllowLicense = *
 LocalFileSigLevel = Never
+EOF
+		cat > "$INSTALL_BIN_CONF" <<EOF
+[options]
+RootDir = /
+DBPath = /var/lib/repoc
+CacheDir = /var/cache/repoc/pkg
+PolicyFile = /usr/share/repoc/license-policy.conf
+Architecture = $REPOC_ARCH
+AllowLicense = *
+LocalFileSigLevel = Required
 EOF
 		cat > "$BUILD_CONF" <<EOF
 [options]
@@ -382,7 +627,7 @@ RootDir = /
 DBPath = /var/lib/repoc
 CacheDir = /var/cache/repoc/pkg
 PolicyFile = /usr/share/repoc/license-policy.conf
-Architecture = x86_64
+Architecture = $REPOC_ARCH
 AllowLicense = *
 LocalFileSigLevel = Never
 Sandbox = current
@@ -394,7 +639,7 @@ BUILDDIR = $_builddir
 MAKEFLAGS = -j$_jobs
 EOF
 	fi
-	chmod 0644 "$INSTALL_CONF" "$BUILD_CONF"
+	chmod 0644 "$INSTALL_CONF" "$INSTALL_BIN_CONF" "$BUILD_CONF"
 }
 
 # Fetch a recipe directory into <write_cache>/extra/<pkg> and verify PKGBUILD SHA-256.
@@ -498,6 +743,7 @@ do_info() {
 	_wcache=$(pick_write_cache)
 	mkdir -p "$_wcache"
 	write_repoc_confs "$_wcache"
+	ensure_bin_manifest
 
 	_targets=$(expand_aliases "$@")
 	_first=1
@@ -521,6 +767,16 @@ do_info() {
 			fi
 		fi
 
+		_bstatus="no"
+		if [ -n "$BIN_MANIFEST" ] && _brow=$(lookup_bin_row "$BIN_MANIFEST" "$_pkg" 2>/dev/null); then
+			_bver=$(printf '%s\n' "$_brow" | awk -F '	' '{print $2}')
+			_brel=$(printf '%s\n' "$_brow" | awk -F '	' '{print $3}')
+			_bfn=$(printf '%s\n' "$_brow" | awk -F '	' '{print $4}')
+			if [ "$_bver-$_brel" = "$_iver-$_irel" ] && [ -n "$_bfn" ]; then
+				_bstatus="yes ($_bfn)"
+			fi
+		fi
+
 		if command -v repoc-build >/dev/null 2>&1; then
 			_si=$(repoc-build --config "$BUILD_CONF" -D "$_rdir" --printsrcinfo 2>/dev/null || true)
 		else
@@ -528,7 +784,7 @@ do_info() {
 		fi
 
 		if [ -n "$_si" ]; then
-			printf '%s\n' "$_si" | awk -v inst="$_inst" -v rpath="$_ipath" '
+			printf '%s\n' "$_si" | awk -v inst="$_inst" -v rpath="$_ipath" -v bstat="$_bstatus" '
 				function add(arr, val) {
 					if (arr == "") return val
 					return arr " " val
@@ -559,6 +815,7 @@ do_info() {
 					printf "Licenses        : %s\n", (lic != "" ? lic : "None")
 					printf "Depends On      : %s\n", (deps != "" ? deps : "None")
 					printf "Make Depends    : %s\n", (mdeps != "" ? mdeps : "None")
+					printf "Prebuilt Binary : %s\n", bstat
 					printf "Installed       : %s\n", inst
 					printf "Recipe Path     : %s\n", rpath
 				}
@@ -567,6 +824,7 @@ do_info() {
 			printf 'Name            : %s\n' "$_pkg"
 			printf 'Version         : %s-%s\n' "$_iver" "$_irel"
 			printf 'Licenses        : %s\n' "$_ilic"
+			printf 'Prebuilt Binary : %s\n' "$_bstatus"
 			printf 'Installed       : %s\n' "$_inst"
 			printf 'Recipe Path     : %s\n' "$_ipath"
 		fi
@@ -589,19 +847,149 @@ dep_satisfied_locally() {
 	repoc --config "$REPOC_CONF" -T "$_dep" >/dev/null 2>&1
 }
 
-dep_in_core() {
-	_name=$1
-	if repoc --config "$REPOC_CONF" -Si "$_name" >/dev/null 2>&1; then
+# Build core_providers.tsv mapping package names AND Provides (including sonames)
+# to owning core package names in a single repoc -Si invocation.
+load_core_providers() {
+	_out="$WORK_TMP/core_providers.tsv"
+	: > "$_out"
+	_dump="$WORK_TMP/core_si.txt"
+	repoc --config "$REPOC_CONF" -Si > "$_dump" 2>/dev/null || true
+	if [ ! -s "$_dump" ] && [ ! -f "$WORK_TMP/core_synced" ]; then
+		: > "$WORK_TMP/core_synced"
+		if run_as_root repoc --config "$REPOC_CONF" -Sy >/dev/null 2>&1; then
+			repoc --config "$REPOC_CONF" -Si > "$_dump" 2>/dev/null || true
+		fi
+	fi
+	if [ -s "$_dump" ]; then
+		awk '
+			function emit(tok, owner) {
+				if (tok == "" || tok == "None") return
+				if (!seen[tok]++) printf "%s\t%s\n", tok, owner
+				bare = tok
+				sub(/[<>=].*$/, "", bare)
+				if (bare != "" && bare != tok && !seen[bare]++) {
+					printf "%s\t%s\n", bare, owner
+				}
+			}
+			/^Name[[:space:]]*:/ {
+				name = $0
+				sub(/^Name[[:space:]]*:[[:space:]]*/, "", name)
+				gsub(/[[:space:]]+$/, "", name)
+				emit(name, name)
+				next
+			}
+			/^Provides[[:space:]]*:/ {
+				if (name == "") next
+				val = $0
+				sub(/^Provides[[:space:]]*:[[:space:]]*/, "", val)
+				n = split(val, arr, /[[:space:]]+/)
+				for (i = 1; i <= n; i++) emit(arr[i], name)
+				next
+			}
+		' "$_dump" > "$_out"
+	fi
+}
+
+# Build extra_providers.tsv mapping virtual provides/sonames -> extra pkgname.
+load_extra_providers() {
+	_out="$WORK_TMP/extra_providers.tsv"
+	: > "$_out"
+	_prov_man="$BIN_MANIFEST"
+	if [ -z "$_prov_man" ]; then
+		_rc=$(pick_read_cache)
+		[ -r "$_rc/extra-bin-manifest.tsv" ] && _prov_man="$_rc/extra-bin-manifest.tsv"
+	fi
+	if [ -n "$_prov_man" ] && [ -r "$_prov_man" ]; then
+		awk -F '	' '
+			function emit(tok, owner) {
+				if (tok == "" || tok == "None") return
+				if (!seen[tok]++) printf "%s\t%s\n", tok, owner
+				bare = tok
+				sub(/[<>=].*$/, "", bare)
+				if (bare != "" && bare != tok && !seen[bare]++) {
+					printf "%s\t%s\n", bare, owner
+				}
+			}
+			NR > 1 && NF >= 7 && $7 != "" {
+				n = split($7, arr, /[[:space:]]+/)
+				for (i = 1; i <= n; i++) emit(arr[i], $1)
+			}
+		' "$_prov_man" >> "$_out"
+	fi
+}
+
+lookup_provider_map() {
+	_map=$1
+	_dep=$2
+	_depname=$3
+	[ -s "$_map" ] || return 1
+	awk -F '	' -v d="$_dep" -v dn="$_depname" '
+		$1 == d { print $2; found = 1; exit }
+		!found && $1 == dn { fallback = $2 }
+		END {
+			if (found) exit 0
+			if (fallback != "") { print fallback; exit 0 }
+			exit 1
+		}
+	' "$_map"
+}
+
+core_provider_for() {
+	_dep=$1
+	_depname=$2
+	if _cp=$(lookup_provider_map "$WORK_TMP/core_providers.tsv" "$_dep" "$_depname"); then
+		printf '%s\n' "$_cp"
+		return 0
+	fi
+	# Fallback for minimal/mock repoc implementations that only handle -Si <name>.
+	if repoc --config "$REPOC_CONF" -Si "$_depname" >/dev/null 2>&1; then
+		printf '%s\n' "$_depname"
 		return 0
 	fi
 	if [ ! -f "$WORK_TMP/core_synced" ]; then
 		: > "$WORK_TMP/core_synced"
 		if run_as_root repoc --config "$REPOC_CONF" -Sy >/dev/null 2>&1; then
-			repoc --config "$REPOC_CONF" -Si "$_name" >/dev/null 2>&1
-			return $?
+			load_core_providers
+			if _cp=$(lookup_provider_map "$WORK_TMP/core_providers.tsv" "$_dep" "$_depname"); then
+				printf '%s\n' "$_cp"
+				return 0
+			fi
+			if repoc --config "$REPOC_CONF" -Si "$_depname" >/dev/null 2>&1; then
+				printf '%s\n' "$_depname"
+				return 0
+			fi
 		fi
 	fi
 	return 1
+}
+
+extra_provider_for() {
+	_dep=$1
+	_depname=$2
+	if lookup_index_row "$INDEX_FILE" "$_depname" >/dev/null 2>&1; then
+		printf '%s\n' "$_depname"
+		return 0
+	fi
+	if _ep=$(lookup_provider_map "$WORK_TMP/extra_providers.tsv" "$_dep" "$_depname"); then
+		if lookup_index_row "$INDEX_FILE" "$_ep" >/dev/null 2>&1; then
+			printf '%s\n' "$_ep"
+			return 0
+		fi
+	fi
+	return 1
+}
+
+bin_entry_matches() {
+	_pkg=$1
+	_want_ver=$2
+	[ "$USE_BIN" -eq 1 ] || return 1
+	[ -n "$BIN_MANIFEST" ] && [ -r "$BIN_MANIFEST" ] || return 1
+	_brow=$(lookup_bin_row "$BIN_MANIFEST" "$_pkg") || return 1
+	_bver=$(printf '%s\n' "$_brow" | awk -F '	' '{print $2}')
+	_brel=$(printf '%s\n' "$_brow" | awk -F '	' '{print $3}')
+	_bfn=$(printf '%s\n' "$_brow" | awk -F '	' '{print $4}')
+	_bsha=$(printf '%s\n' "$_brow" | awk -F '	' '{print $5}')
+	[ "${_bver}-${_brel}" = "$_want_ver" ] && [ -n "$_bfn" ] && [ -n "$_bsha" ]
 }
 
 # Post-order DFS dependency resolver. Body runs in a subshell so every shell
@@ -624,71 +1012,135 @@ resolve_extra() {
 		irel=$(printf '%s\n' "$row" | awk -F '	' '{print $3}')
 		want_ver="${iver}-${irel}"
 
-		need_build=1
+		need_pkg=1
 		if [ "$CMD" = "install" ] && [ "$FORCE" -eq 0 ]; then
 			inst_line=$(repoc --config "$REPOC_CONF" -Q "$pkg" 2>/dev/null || true)
 			if [ "$inst_line" = "$pkg $want_ver" ]; then
-				need_build=0
+				need_pkg=0
 				if [ "$is_explicit" -eq 1 ]; then
-					note "$pkg $want_ver is up to date -- skipping (use -f to force rebuild)"
+					note "$pkg $want_ver is up to date -- skipping (use -f to force)"
 				fi
 			fi
 		elif [ "$CMD" = "build" ] && [ "$is_explicit" -eq 0 ] && [ "$FORCE" -eq 0 ]; then
 			if dep_satisfied_locally "$pkg"; then
-				need_build=0
+				need_pkg=0
 			fi
 		fi
 
-		if [ "$need_build" -eq 1 ]; then
-			rdir=$(fetch_recipe "$INDEX_FILE" "$WRITE_CACHE" "$pkg")
-			si=$(repoc-build --config "$BUILD_CONF" -D "$rdir" --printsrcinfo) || \
-				die "repoc-build --printsrcinfo failed for '$pkg'"
+		if [ "$need_pkg" -eq 1 ]; then
+			mode="src"
+			deps=""
+			self_provs=""
 
-			deps=$(printf '%s\n' "$si" | awk -v nocheck="$NOCHECK" '
-				{
-					line = $0
-					sub(/^[[:space:]]+/, "", line)
-					eq = index(line, " = ")
-					if (eq == 0) next
-					k = substr(line, 1, eq - 1)
-					v = substr(line, eq + 3)
-					if (k == "depends" || k == "makedepends" || (nocheck == 0 && k == "checkdepends")) {
-						if (!seen[v]++) print v
+			if [ "$CMD" = "install" ] && bin_entry_matches "$pkg" "$want_ver"; then
+				mode="bin"
+				brow=$(lookup_bin_row "$BIN_MANIFEST" "$pkg")
+				bdeps=$(printf '%s\n' "$brow" | awk -F '	' '{print $6}')
+				self_provs=$(printf '%s\n' "$brow" | awk -F '	' '{print $7}')
+				if [ -n "$bdeps" ]; then
+					deps=$(printf '%s\n' "$bdeps" | tr ' ' '\n' | awk 'length($0) > 0 && !seen[$0]++ { print }')
+				else
+					# 5-column manifest without depends: read runtime depends from recipe.
+					rdir=$(fetch_recipe "$INDEX_FILE" "$WRITE_CACHE" "$pkg")
+					si=$(repoc-build --config "$BUILD_CONF" -D "$rdir" --printsrcinfo) || \
+						die "repoc-build --printsrcinfo failed for '$pkg'"
+					deps=$(printf '%s\n' "$si" | awk '
+						{
+							line = $0
+							sub(/^[[:space:]]+/, "", line)
+							eq = index(line, " = ")
+							if (eq == 0) next
+							k = substr(line, 1, eq - 1)
+							v = substr(line, eq + 3)
+							if (k == "depends" && !seen[v]++) print v
+						}
+					')
+				fi
+			else
+				mode="src"
+				rdir=$(fetch_recipe "$INDEX_FILE" "$WRITE_CACHE" "$pkg")
+				si=$(repoc-build --config "$BUILD_CONF" -D "$rdir" --printsrcinfo) || \
+					die "repoc-build --printsrcinfo failed for '$pkg'"
+
+				# Register any provides from this recipe into extra_providers.tsv.
+				printf '%s\n' "$si" | awk -v owner="$pkg" '
+					{
+						line = $0
+						sub(/^[[:space:]]+/, "", line)
+						eq = index(line, " = ")
+						if (eq == 0) next
+						k = substr(line, 1, eq - 1)
+						v = substr(line, eq + 3)
+						if (k == "provides" || k == "pkgname") {
+							printf "%s\t%s\n", v, owner
+							bare = v
+							sub(/[<>=].*$/, "", bare)
+							if (bare != "" && bare != v) printf "%s\t%s\n", bare, owner
+						}
 					}
-				}
-			')
+				' >> "$WORK_TMP/extra_providers.tsv"
+
+				self_provs=$(printf '%s\n' "$si" | awk '
+					{
+						line = $0
+						sub(/^[[:space:]]+/, "", line)
+						eq = index(line, " = ")
+						if (eq == 0) next
+						k = substr(line, 1, eq - 1)
+						v = substr(line, eq + 3)
+						if (k == "provides" || k == "pkgname") printf "%s ", v
+					}
+				')
+
+				deps=$(printf '%s\n' "$si" | awk -v nocheck="$NOCHECK" '
+					{
+						line = $0
+						sub(/^[[:space:]]+/, "", line)
+						eq = index(line, " = ")
+						if (eq == 0) next
+						k = substr(line, 1, eq - 1)
+						v = substr(line, eq + 3)
+						if (k == "depends" || k == "makedepends" || (nocheck == 0 && k == "checkdepends")) {
+							if (!seen[v]++) print v
+						}
+					}
+				')
+			fi
 
 			for dep in $deps; do
-				# Strip version operators to obtain bare package name.
 				depname=${dep%%[<>=]*}
 				[ -n "$depname" ] || continue
 
-				# Skip self-references (e.g. split packages or provides).
+				# Skip self-references (split pkgnames or own provides).
 				[ "$depname" = "$pkg" ] && continue
+				case " $self_provs " in
+				*" $dep "*|*" $depname "*|*" $depname="*) continue ;;
+				esac
 
 				# Skip if already satisfied by installed packages.
 				if dep_satisfied_locally "$dep"; then
 					continue
 				fi
 
-				# Ignore bare soname tokens when the owning package is handled separately.
-				case "$depname" in
-				*.so|*.so.*) continue ;;
-				esac
-
-				if dep_in_core "$depname"; then
-					if ! file_has_line "$WORK_TMP/core_deps" "$depname"; then
-						printf '%s\n' "$depname" >> "$WORK_TMP/core_deps"
+				if cprov=$(core_provider_for "$dep" "$depname"); then
+					if ! file_has_line "$WORK_TMP/core_deps" "$cprov"; then
+						printf '%s\n' "$cprov" >> "$WORK_TMP/core_deps"
 					fi
-				elif lookup_index_row "$INDEX_FILE" "$depname" >/dev/null 2>&1; then
-					resolve_extra "$depname" 0
+				elif eprov=$(extra_provider_for "$dep" "$depname"); then
+					if [ "$eprov" != "$pkg" ]; then
+						resolve_extra "$eprov" 0
+					fi
 				else
+					# Ignore unresolved bare sonames when the owning package is handled separately.
+					case "$depname" in
+					*.so|*.so.*) continue ;;
+					esac
 					die "unresolved dependency '$dep' required by '$pkg'"
 				fi
 			done
 
-			if ! file_has_line "$WORK_TMP/extra_order" "$pkg"; then
-				printf '%s\n' "$pkg" >> "$WORK_TMP/extra_order"
+			if ! grep -q "	${pkg}\$" "$WORK_TMP/extra_plan" 2>/dev/null; then
+				printf '%s\t%s\n' "$mode" "$pkg" >> "$WORK_TMP/extra_plan"
 			fi
 		fi
 
@@ -697,33 +1149,112 @@ resolve_extra() {
 	)
 }
 
+download_verified_bin() {
+	_dvb_pkg=$1
+	_dvb_bdir="$WRITE_CACHE/binpkg"
+	mkdir -p "$_dvb_bdir"
+	chmod 0755 "$_dvb_bdir" 2>/dev/null || true
+
+	_dvb_row=$(lookup_bin_row "$BIN_MANIFEST" "$_dvb_pkg") || die "prebuilt binary entry vanished for '$_dvb_pkg'"
+	_dvb_fn=$(printf '%s\n' "$_dvb_row" | awk -F '	' '{print $4}')
+	_dvb_sha=$(printf '%s\n' "$_dvb_row" | awk -F '	' '{print $5}')
+	case "$_dvb_fn" in
+	*.pkg.tar.zst) ;;
+	*) _dvb_fn="${_dvb_fn}.pkg.tar.zst" ;;
+	esac
+
+	_dvb_dest="$_dvb_bdir/$_dvb_fn"
+	_dvb_sigdest="${_dvb_dest}.sig"
+	_dvb_relpkg="packages/$REPOC_ARCH/$_dvb_fn"
+	_dvb_relsig="${_dvb_relpkg}.sig"
+
+	_dvb_need=1
+	if [ -f "$_dvb_dest" ] && [ -f "$_dvb_sigdest" ]; then
+		_dvb_cursha=$(sha256_file "$_dvb_dest")
+		if [ "$_dvb_cursha" = "$_dvb_sha" ]; then
+			_dvb_need=0
+		fi
+	fi
+
+	if [ "$_dvb_need" -eq 1 ]; then
+		_dvb_tmppkg="$WORK_TMP/$_dvb_fn.part"
+		_dvb_tmpsig="$WORK_TMP/$_dvb_fn.sig.part"
+		note "downloading prebuilt binary $_dvb_fn from $BIN_URL"
+		fetch_bin_rel "$_dvb_relpkg" "$_dvb_tmppkg" || \
+			die "failed to download $_dvb_relpkg from $BIN_URL"
+		_dvb_gotsha=$(sha256_file "$_dvb_tmppkg")
+		if [ "$_dvb_gotsha" != "$_dvb_sha" ]; then
+			rm -f "$_dvb_tmppkg"
+			die "SHA-256 mismatch for $_dvb_fn (expected $_dvb_sha, got $_dvb_gotsha)"
+		fi
+		fetch_bin_rel "$_dvb_relsig" "$_dvb_tmpsig" || \
+			die "failed to download signature $_dvb_relsig from $BIN_URL"
+		chmod 0644 "$_dvb_tmppkg" "$_dvb_tmpsig"
+		mv "$_dvb_tmppkg" "$_dvb_dest"
+		mv "$_dvb_tmpsig" "$_dvb_sigdest"
+	fi
+
+	printf '%s\n' "$_dvb_dest"
+}
+
+flush_bin_batch() {
+	_batch_files=$1
+	[ -n "$_batch_files" ] || return 0
+	note "installing signed prebuilt extra package(s)"
+	# shellcheck disable=SC2086
+	if [ "$NOCONFIRM" -eq 1 ]; then
+		run_as_root repoc --config "$INSTALL_BIN_CONF" -U --noconfirm $_batch_files
+	else
+		run_as_root repoc --config "$INSTALL_BIN_CONF" -U $_batch_files
+	fi
+}
+
 do_build_or_install() {
 	[ $# -gt 0 ] || die_usage "$CMD requires at least one package name"
 	command -v repoc >/dev/null 2>&1 || die "repoc is not installed"
-	command -v repoc-build >/dev/null 2>&1 || die "repoc-build is not installed"
+
+	USE_BIN=0
+	if [ "$CMD" = "install" ] && [ "$BUILD_FROM_SOURCE" -eq 0 ] && [ "$NO_BIN" -eq 0 ]; then
+		USE_BIN=1
+	fi
 
 	INDEX_FILE=$(ensure_index)
 	WRITE_CACHE=$(pick_write_cache)
 	mkdir -p "$WRITE_CACHE"
 	write_repoc_confs "$WRITE_CACHE"
 
+	if [ "$USE_BIN" -eq 1 ]; then
+		ensure_bin_manifest
+		if [ -z "$BIN_MANIFEST" ]; then
+			USE_BIN=0
+		fi
+	else
+		BIN_MANIFEST=""
+	fi
+
 	: > "$WORK_TMP/visiting"
 	: > "$WORK_TMP/visited"
-	: > "$WORK_TMP/extra_order"
+	: > "$WORK_TMP/extra_plan"
 	: > "$WORK_TMP/core_deps"
 
+	load_core_providers
+	load_extra_providers
+
 	_targets=$(expand_aliases "$@")
+	_resolved_targets=""
 	for _t in $_targets; do
-		lookup_index_row "$INDEX_FILE" "$_t" >/dev/null 2>&1 || \
+		if _ep=$(extra_provider_for "$_t" "$_t"); then
+			_resolved_targets="$_resolved_targets${_resolved_targets:+ }$_ep"
+		else
 			die "recipe '$_t' not found in extra index (try '$PROG sync' or '$PROG search $_t')"
+		fi
 	done
 
-	for _t in $_targets; do
+	for _t in $_resolved_targets; do
 		resolve_extra "$_t" 1
 	done
 
 	_core_list=$(cat "$WORK_TMP/core_deps")
-	_extra_list=$(cat "$WORK_TMP/extra_order")
 
 	if [ -n "$_core_list" ]; then
 		note "installing core dependencies: $(printf '%s' "$_core_list" | tr '\n' ' ')"
@@ -735,12 +1266,21 @@ do_build_or_install() {
 		fi
 	fi
 
-	if [ -z "$_extra_list" ]; then
-		note "nothing to build"
+	if [ ! -s "$WORK_TMP/extra_plan" ]; then
+		note "nothing to install"
 		return 0
 	fi
 
-	note "build order: $(printf '%s' "$_extra_list" | tr '\n' ' ')"
+	_bin_pkgs=$(awk -F '	' '$1 == "bin" { printf "%s ", $2 }' "$WORK_TMP/extra_plan")
+	_src_pkgs=$(awk -F '	' '$1 == "src" { printf "%s ", $2 }' "$WORK_TMP/extra_plan")
+	if [ -n "$_bin_pkgs" ]; then
+		note "prebuilt extra-bin plan: $_bin_pkgs"
+	fi
+	if [ -n "$_src_pkgs" ]; then
+		command -v repoc-build >/dev/null 2>&1 || die "repoc-build is not installed"
+		note "source build order: $_src_pkgs"
+	fi
+
 	_sde="${SOURCE_DATE_EPOCH:-$(date +%s)}"
 	_pkgdest="$WRITE_CACHE/pkg"
 	_dbpath="/var/lib/repoc"
@@ -758,8 +1298,25 @@ do_build_or_install() {
 		[ -n "$_cfg_db" ] && _dbpath=$_cfg_db
 	fi
 
-	for _epkg in $_extra_list; do
+	_pending_bin=""
+	while IFS='	' read -r _mode _epkg; do
+		[ -n "$_epkg" ] || continue
+		if [ "$_mode" = "bin" ]; then
+			_bfile=$(download_verified_bin "$_epkg")
+			_pending_bin="$_pending_bin${_pending_bin:+ }$_bfile"
+			continue
+		fi
+
+		# Flush any preceding prebuilt binary dependencies before compiling from source.
+		if [ -n "$_pending_bin" ]; then
+			flush_bin_batch "$_pending_bin"
+			_pending_bin=""
+		fi
+
 		_rdir="$WRITE_CACHE/extra/$_epkg"
+		if [ ! -f "$_rdir/PKGBUILD" ]; then
+			_rdir=$(fetch_recipe "$INDEX_FILE" "$WRITE_CACHE" "$_epkg")
+		fi
 		_plist=$(repoc-build --config "$BUILD_CONF" -D "$_rdir" --packagelist) || \
 			die "repoc-build --packagelist failed for '$_epkg'"
 
@@ -774,7 +1331,7 @@ do_build_or_install() {
 		for _pf in $_plist; do
 			_full="$_pkgdest/$_pf"
 			[ -f "$_full" ] || die "expected built package not found: $_full"
-			_built_files="$_built_files $_full"
+			_built_files="$_built_files${_built_files:+ }$_full"
 		done
 
 		if [ "$CMD" = "install" ]; then
@@ -791,7 +1348,12 @@ do_build_or_install() {
 				printf '%s/%s\n' "$_pkgdest" "$_pf"
 			done
 		fi
-	done
+	done < "$WORK_TMP/extra_plan"
+
+	if [ -n "$_pending_bin" ]; then
+		flush_bin_batch "$_pending_bin"
+		_pending_bin=""
+	fi
 }
 
 # ---- Option & command parsing ----
@@ -809,6 +1371,25 @@ while [ $# -gt 0 ]; do
 	-V|--version)
 		printf '%s %s\n' "$PROG" "$VERSION"
 		exit 0
+		;;
+	-B|--build)
+		BUILD_FROM_SOURCE=1
+		shift
+		;;
+	--no-bin)
+		NO_BIN=1
+		shift
+		;;
+	--bin-url)
+		[ $# -ge 2 ] || die_usage "$1 requires an argument"
+		BIN_URL=$2
+		BIN_URL_OVERRIDE=1
+		shift 2
+		;;
+	--bin-url=*)
+		BIN_URL=${1#--bin-url=}
+		BIN_URL_OVERRIDE=1
+		shift
 		;;
 	-C|--cache)
 		[ $# -ge 2 ] || die_usage "$1 requires an argument"

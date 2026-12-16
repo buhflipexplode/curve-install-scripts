@@ -5,13 +5,16 @@
 .Os
 .Sh NAME
 .Nm repoc-extra
-.Nd fetch, build, and install Curve Linux extra source recipes
+.Nd install signed Curve Linux extra binaries or build extra source recipes
 .Sh SYNOPSIS
 .Nm
-.Op Fl hVfy
+.Op Fl hVfyB
 .Op Fl C Ar dir
 .Op Fl c Ar conf
 .Op Fl u Ar url
+.Op Fl -bin-url Ar url
+.Op Fl -build
+.Op Fl -no-bin
 .Op Fl -noconfirm
 .Op Fl -nocheck
 .Ar command
@@ -19,46 +22,81 @@
 .Sh DESCRIPTION
 The
 .Nm
-utility manages source recipes from the Curve Linux
+utility manages packages from the Curve Linux
 .Cm extra
-repository without requiring
+ecosystem without requiring
 .Xr git 1
 or Podman.
 Recipe indices and
 .Pa PKGBUILD
-files are fetched over HTTPS with
-.Xr curl 1
+files are fetched over HTTPS from
+.Cm buhflipexplode/extra
 and verified against SHA-256 checksums recorded in
 .Pa index.tsv .
 .Pp
-When building or installing recipes,
+By default,
+.Nm Cm install
+uses the signed prebuilt binary repository
+.Cm buhflipexplode/extra-bin
+as a fast path.
+When a package's version and release in
+.Pa packages/x86_64/manifest.tsv
+(or
+.Pa packages/x86_64/extra.db )
+matches
+.Pa index.tsv ,
 .Nm
-evaluates
+resolves its runtime
+.Cm depends
+closure, downloads each
+.Pa .pkg.tar.zst
+archive and detached
+.Pa .pkg.tar.zst.sig
+signature, verifies the SHA-256 digest, and installs via
+.Xr repoc 8
+.Fl U
+with
+.Cm LocalFileSigLevel = Required
+(verifying Ed25519 signatures against
+.Pa /etc/repoc.d/keyrings ) .
+.Pp
+For any package absent from
+.Cm extra-bin ,
+whose binary version does not match
+.Pa index.tsv ,
+or when
+.Fl B / Fl -build ,
+.Fl -no-bin ,
+or
+.Cm build
+is used,
+.Nm
+falls back seamlessly to compiling from source recipes.
+In source mode it recursively resolves and topologically sorts
 .Cm depends
 and
 .Cm makedepends
 with
-.Xr repoc-build 8 ,
-installs required binary packages from configured
-.Xr repoc 8
-repositories automatically, recursively resolves and builds any required
-.Cm extra
-dependencies in topological order using
 .Xr repoc-build 8
-with
+using
 .Cm Sandbox = current
 and
 .Cm AllowLicense = * ,
-and installs the resulting archives via
-.Xr repoc 8
-.Fl U .
+and installs locally compiled archives with
+.Cm LocalFileSigLevel = Never .
 .Pp
 The commands are as follows:
 .Bl -tag -width Ds
 .It Cm sync
 Download
 .Pa index.tsv
-from the extra repository into the recipe cache.
+from the extra recipe repository and
+.Pa manifest.tsv
+(or
+.Pa extra.db )
+from the
+.Cm extra-bin
+binary repository into the local cache.
 .It Cm list
 List every recipe recorded in the cached
 .Pa index.tsv .
@@ -67,18 +105,21 @@ Perform a case-insensitive substring search across recipe names, versions,
 and license identifiers.
 When multiple patterns are given, recipes matching all patterns are shown.
 .It Cm info Ar pkg ...
-Display metadata, dependencies, installation status, and recipe path for
-each requested package.
+Display metadata, dependencies, prebuilt binary availability, installation
+status, and recipe path for each requested package.
 .It Cm build Ar pkg ...
-Resolve dependencies and build the requested extra packages locally,
-printing the paths of the produced
+Resolve dependencies and compile the requested extra packages from source
+locally, printing the paths of the produced
 .Pa .pkg.tar.zst
 archives without installing the top-level targets.
 .It Cm install Ar pkg ...
-Resolve dependencies, build required extra recipes in topological order,
-and install each built package with
-.Xr repoc 8
-.Fl U .
+Resolve dependencies and install signed prebuilt binaries from
+.Cm extra-bin
+when available, compiling from source recipes as fallback (or always when
+.Fl B / Fl -build
+or
+.Fl -no-bin
+is given).
 .El
 .Pp
 The following meta-aliases are expanded by
@@ -98,8 +139,21 @@ and
 .Pp
 The options are as follows:
 .Bl -tag -width Ds
+.It Fl B , Fl -build
+Compile requested packages and extra dependencies from source recipes instead
+of downloading prebuilt binaries from
+.Cm extra-bin .
+.It Fl -bin-url Ar url
+Fetch prebuilt binary manifests, archives, and signatures from
+.Ar url
+instead of the default
+.Cm extra-bin
+dataset.
+Local directories and
+.Cm file://
+URLs are also accepted.
 .It Fl C Ar dir , Fl -cache Ar dir
-Store cached indices, recipes, sources, and built packages under
+Store cached indices, recipes, sources, and packages under
 .Ar dir .
 By default,
 .Pa /var/cache/repoc/extra
@@ -114,17 +168,20 @@ settings from
 instead of
 .Pa /etc/repoc.conf .
 .It Fl f , Fl -force
-Rebuild and reinstall target packages even when the matching version is
+Reinstall or rebuild target packages even when the matching version is
 already installed.
 .It Fl h , Fl -help
 Display a usage summary and exit.
+.It Fl -no-bin
+Disable prebuilt binary lookup and download from
+.Cm extra-bin .
 .It Fl -nocheck
 Skip the
 .Fn check
 phase when invoking
 .Xr repoc-build 8 .
 .It Fl u Ar url , Fl -url Ar url
-Fetch recipes from
+Fetch source recipes from
 .Ar url
 instead of the default Hugging Face extra dataset.
 Local directories and
@@ -137,13 +194,17 @@ Pass
 .Fl -noconfirm
 to
 .Xr repoc 8
-when installing core dependencies and built packages.
+when installing core dependencies and extra packages.
 .El
 .Sh ENVIRONMENT
 .Bl -tag -width Ds
 .It Ev JOBS
 Number of parallel build jobs passed via
 .Cm MAKEFLAGS .
+.It Ev REPOC_EXTRA_BIN_URL
+Default prebuilt binary repository URL when
+.Fl -bin-url
+is not specified.
 .It Ev REPOC_EXTRA_CACHE
 Default cache directory when
 .Fl C
@@ -155,7 +216,7 @@ configuration path when
 .Fl c
 is not specified.
 .It Ev REPOC_EXTRA_URL
-Default extra repository URL when
+Default extra source repository URL when
 .Fl u
 is not specified.
 .El
@@ -163,19 +224,29 @@ is not specified.
 .Bl -tag -width Ds
 .It Pa /etc/repoc.conf
 Base package manager configuration.
+.It Pa /etc/repoc.d/keyrings
+Ed25519 keyring verified by
+.Xr repoc 8
+when installing signed prebuilt binaries from
+.Cm extra-bin .
 .It Pa /var/cache/repoc/extra/index.tsv
 System-wide cached extra recipe index.
+.It Pa /var/cache/repoc/extra/extra-bin-manifest.tsv
+System-wide cached prebuilt binary manifest.
 .It Pa ~/.cache/repoc-extra/index.tsv
 Per-user fallback recipe index cache.
 .El
 .Sh EXIT STATUS
 .Ex -std
 .Sh EXAMPLES
-Synchronize the extra recipe index and build and install
-.Xr git 1 :
+Synchronize extra indices and install a prebuilt signed binary:
 .Pp
 .Dl $ repoc-extra sync
-.Dl $ repoc-extra install git
+.Dl $ repoc-extra install thunar
+.Pp
+Force compiling from source recipes instead of downloading prebuilt binaries:
+.Pp
+.Dl $ repoc-extra install --build thunar
 .Pp
 Search for NVIDIA recipes and install the full driver stack:
 .Pp
