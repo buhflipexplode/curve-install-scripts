@@ -9,7 +9,7 @@
 set -eu
 
 PROG="repoc-extra"
-VERSION="0.5.0"
+VERSION="0.5.1"
 
 DEFAULT_URL="https://huggingface.co/datasets/buhflipexplode/extra"
 DEFAULT_BIN_URL="https://huggingface.co/datasets/buhflipexplode/extra-bin"

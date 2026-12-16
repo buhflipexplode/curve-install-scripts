@@ -8,7 +8,7 @@
 set -eu
 
 PROG="mkinitramfs"
-VERSION="0.5.0"
+VERSION="0.5.1"
 
 HELPER="${CURVE_BOOT_HELPER:-/usr/lib/curve-install-scripts/curve-boot-helper}"
 if [ ! -x "$HELPER" ]; then
