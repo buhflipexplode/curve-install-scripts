@@ -7,7 +7,7 @@
 set -eu
 
 PROG="curvestrap"
-VERSION="0.4.0"
+VERSION="0.4.1"
 
 DEFAULT_MIRROR='https://huggingface.co/datasets/buhflipexplode/curve-bin/resolve/main/packages/$arch'
 
@@ -16,13 +16,13 @@ runit runit-curve skalibs mdevd plugd repoc ca-certificates libcurl openssl \
 libarchive zlib zstd bzip2 xz lz4 expat ncurses libedit less mandoc iana-etc \
 tzdata libcap libuuid ext4tools orsync"
 
-BASE_DEVEL_PKGS="llvm clang lld compiler-rt libc++ libunwind cmake meson bmake \
+BASE_DEVEL_PKGS="llvm clang lld lldb compiler-rt libc++ libunwind cmake meson bmake \
 samurai byacc om4 flex slibtool pkgconf linux-api-headers python perl libelf \
 libffi bc file"
 
 GUI_CORE_PKGS="seatd dbus mesa wlroots curvewm foot fuzzel yserver st dmenu \
-dejavu-fonts xkeyboard-config dhcpcd opendoas sudo mg grim slurp wlr-randr \
-xdg-utils"
+dejavu-fonts xkeyboard-config dhcpcd wpa_supplicant curvenet opendoas sudo mg \
+grim slurp wlr-randr xdg-utils"
 
 NL="
 "
@@ -67,7 +67,7 @@ Options:
 If no packages are given, or if "base" is listed, the Curve core userland
 package set is selected. Group aliases:
   base        Core Curve Linux userland
-  base-devel  LLVM/Clang/CMake/Meson/bmake/samurai build toolchain
+  base-devel  LLVM/Clang/LLDB/CMake/Meson/bmake/samurai build toolchain
   gui         Wayland + yserver X11 desktop stack (alias: desktop)
 EOF
 }

@@ -53,9 +53,9 @@ assert_not_contains() {
 
 for tool in curvestrap curve-chroot genfstab curve-boot mkinitramfs sv-enable sv-disable repoc-extra cfdisk; do
 	out=$("$REPO_DIR/$tool" --version)
-	assert_contains "$out" "$tool 0.4.0" "$tool --version"
+	assert_contains "$out" "$tool 0.4.1" "$tool --version"
 	out=$("$REPO_DIR/$tool" -V)
-	assert_contains "$out" "$tool 0.4.0" "$tool -V"
+	assert_contains "$out" "$tool 0.4.1" "$tool -V"
 	out=$("$REPO_DIR/$tool" --help)
 	assert_contains "$out" "usage: $tool" "$tool --help"
 	out=$("$REPO_DIR/$tool" -h)
@@ -355,12 +355,15 @@ mkdir -p "$ROOT4"
 PATH="$CS_MOCK:$PATH" MOCK_HAS_CIS=1 MOCK_HAS_KFS=1 "$REPO_DIR/curvestrap" -N -G -M -C "$CUSTOM_CONF" "$ROOT4" base base-devel gui
 repoc_calls4=$(cat "$CS_LOG")
 assert_contains "$repoc_calls4" "clang" "curvestrap base-devel includes clang"
+assert_contains "$repoc_calls4" "lldb" "curvestrap base-devel includes lldb"
 assert_contains "$repoc_calls4" "cmake" "curvestrap base-devel includes cmake"
 assert_contains "$repoc_calls4" "bmake" "curvestrap base-devel includes bmake"
 assert_contains "$repoc_calls4" "curvewm" "curvestrap gui includes curvewm"
 assert_contains "$repoc_calls4" "yserver" "curvestrap gui includes yserver"
 assert_contains "$repoc_calls4" "seatd" "curvestrap gui includes seatd"
 assert_contains "$repoc_calls4" "dbus" "curvestrap gui includes dbus"
+assert_contains "$repoc_calls4" "wpa_supplicant" "curvestrap gui includes wpa_supplicant"
+assert_contains "$repoc_calls4" "curvenet" "curvestrap gui includes curvenet"
 
 # Conflicting flags
 if "$REPO_DIR/curvestrap" -G -K "$ROOT1" >/dev/null 2>&1; then

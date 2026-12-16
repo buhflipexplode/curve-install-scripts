@@ -8,7 +8,7 @@
 set -eu
 
 PROG="repoc-extra"
-VERSION="0.4.0"
+VERSION="0.4.1"
 
 DEFAULT_URL="https://huggingface.co/datasets/buhflipexplode/extra"
 SYS_CACHE="/var/cache/repoc/extra"
