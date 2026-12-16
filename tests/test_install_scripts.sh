@@ -547,11 +547,11 @@ EOF
 CURVE_BOOT_HELPER="$REPO_DIR/curve-boot-helper" \
 	"$REPO_DIR/mkinitramfs" -P --root "$MK_ROOT" >/dev/null 2>&1
 [ -s "$MK_ROOT/boot/initramfs-6.16.1-curve.img" ] && pass "mkinitramfs -P creates /boot/initramfs-6.16.1-curve.img" || fail "mkinitramfs -P creates /boot/initramfs-6.16.1-curve.img"
-_cpio_txt=$(tr '\0' '\n' < "$MK_ROOT/boot/initramfs-6.16.1-curve.img")
-if printf '%s\n' "$_cpio_txt" | grep -q "nvidia-drm.ko" && \
-   printf '%s\n' "$_cpio_txt" | grep -q "drm_ttm_helper.ko" && \
-   printf '%s\n' "$_cpio_txt" | grep -q "gsp_ga10x.bin" && \
-   printf '%s\n' "$_cpio_txt" | grep -q "custom.dat"; then
+tr '\0' '\n' < "$MK_ROOT/boot/initramfs-6.16.1-curve.img" > "$TMP/mk-cpio.txt"
+if grep -q "nvidia-drm.ko" "$TMP/mk-cpio.txt" && \
+   grep -q "drm_ttm_helper.ko" "$TMP/mk-cpio.txt" && \
+   grep -q "gsp_ga10x.bin" "$TMP/mk-cpio.txt" && \
+   grep -q "custom.dat" "$TMP/mk-cpio.txt"; then
 	pass "mkinitramfs bundles MODULES deps, nvidia firmware, and FILES"
 else
 	fail "mkinitramfs bundles MODULES deps, nvidia firmware, and FILES"
