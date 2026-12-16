@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: 0BSD
+# /etc/default/curve-boot: defaults for curve-boot(8) update and status.
+
+# Mount point of the EFI System Partition (ESP).
+EFI_DIR="/efi"
+
+# Subdirectory under <EFI_DIR>/EFI/ used by Curve Linux's Limine installation.
+# curve-boot update auto-detects existing EFI/curve vs EFI/Curve when present.
+BOOTLOADER_ID="curve"
+
+# Extra kernel command-line arguments appended to root=... rootfstype=... rw.
+# Example: CMDLINE_EXTRA="nvidia_drm.modeset=1 nvidia_drm.fbdev=1"
+CMDLINE_EXTRA=""

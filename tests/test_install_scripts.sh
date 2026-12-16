@@ -51,11 +51,11 @@ assert_not_contains() {
 
 # ---- 1. CLI help/version/error tests ----
 
-for tool in curvestrap curve-chroot genfstab curve-boot sv-enable sv-disable repoc-extra cfdisk; do
+for tool in curvestrap curve-chroot genfstab curve-boot mkinitramfs sv-enable sv-disable repoc-extra cfdisk; do
 	out=$("$REPO_DIR/$tool" --version)
-	assert_contains "$out" "$tool 0.3.0" "$tool --version"
+	assert_contains "$out" "$tool 0.4.0" "$tool --version"
 	out=$("$REPO_DIR/$tool" -V)
-	assert_contains "$out" "$tool 0.3.0" "$tool -V"
+	assert_contains "$out" "$tool 0.4.0" "$tool -V"
 	out=$("$REPO_DIR/$tool" --help)
 	assert_contains "$out" "usage: $tool" "$tool --help"
 	out=$("$REPO_DIR/$tool" -h)
@@ -504,6 +504,75 @@ CURVE_BOOT_MOUNTINFO="$CB_MI" \
 cb_blog=$(cat "$CB_LIMINE_LOG")
 assert_contains "$cb_blog" "bios-install /dev/fakebios" "curve-boot --bios invokes limine bios-install"
 
+# ---- 7b. mkinitramfs -P (MODULES/FILES) & curve-boot update/status tests ----
+
+MK_ROOT="$TMP/mkroot"
+MK_EFI="$TMP/mkefi"
+mkdir -p "$MK_ROOT/boot" "$MK_ROOT/etc/default" "$MK_ROOT/etc/modprobe.d" \
+	"$MK_ROOT/usr/lib/modules/6.16.1/extramodules" \
+	"$MK_ROOT/usr/lib/modules/6.16.1/kernel/drivers/gpu/drm" \
+	"$MK_ROOT/usr/lib/firmware/nvidia/580.196.07" \
+	"$MK_ROOT/usr/share/limine" \
+	"$MK_EFI/EFI/curve" "$MK_EFI/EFI/GRUB"
+printf 'FAKEKERNEL' > "$MK_ROOT/boot/vmlinuz-6.16.1-curve"
+printf 'FAKEEFI' > "$MK_ROOT/usr/share/limine/BOOTX64.EFI"
+printf 'HOSTGRUB_UNTOUCHED' > "$MK_EFI/EFI/GRUB/grubx64.efi"
+printf 'FAKE_NV' > "$MK_ROOT/usr/lib/modules/6.16.1/extramodules/nvidia.ko"
+printf 'FAKE_NVM' > "$MK_ROOT/usr/lib/modules/6.16.1/extramodules/nvidia-modeset.ko"
+printf 'FAKE_NVD' > "$MK_ROOT/usr/lib/modules/6.16.1/extramodules/nvidia-drm.ko"
+printf 'FAKE_TTM' > "$MK_ROOT/usr/lib/modules/6.16.1/kernel/drivers/gpu/drm/drm_ttm_helper.ko"
+printf 'FAKE_GSP' > "$MK_ROOT/usr/lib/firmware/nvidia/580.196.07/gsp_ga10x.bin"
+printf 'CUSTOM_DATA' > "$MK_ROOT/etc/custom.dat"
+printf 'options nvidia_drm modeset=1 fbdev=1\n' > "$MK_ROOT/etc/modprobe.d/nvidia.conf"
+cat > "$MK_ROOT/usr/lib/modules/6.16.1/modules.dep" <<'EOF'
+extramodules/nvidia-drm.ko: extramodules/nvidia-modeset.ko kernel/drivers/gpu/drm/drm_ttm_helper.ko
+extramodules/nvidia-modeset.ko: extramodules/nvidia.ko
+extramodules/nvidia.ko:
+kernel/drivers/gpu/drm/drm_ttm_helper.ko:
+EOF
+cat > "$MK_ROOT/etc/mkinitramfs.conf" <<'EOF'
+MODULES="nvidia_drm"
+FILES="/etc/custom.dat"
+COMPRESSION="none"
+EOF
+cat > "$MK_ROOT/etc/fstab" <<'EOF'
+UUID=99999999-8888-7777-6666-555555555555 / kestrel rw,relatime 0 1
+EOF
+cat > "$MK_ROOT/etc/default/curve-boot" <<EOF
+EFI_DIR="$MK_EFI"
+BOOTLOADER_ID="Curve"
+CMDLINE_EXTRA="nvidia_drm.modeset=1 nvidia_drm.fbdev=1"
+EOF
+
+CURVE_BOOT_HELPER="$REPO_DIR/curve-boot-helper" \
+	"$REPO_DIR/mkinitramfs" -P --root "$MK_ROOT" >/dev/null 2>&1
+[ -s "$MK_ROOT/boot/initramfs-6.16.1-curve.img" ] && pass "mkinitramfs -P creates /boot/initramfs-6.16.1-curve.img" || fail "mkinitramfs -P creates /boot/initramfs-6.16.1-curve.img"
+_cpio_txt=$(tr '\0' '\n' < "$MK_ROOT/boot/initramfs-6.16.1-curve.img")
+if printf '%s\n' "$_cpio_txt" | grep -q "nvidia-drm.ko" && \
+   printf '%s\n' "$_cpio_txt" | grep -q "drm_ttm_helper.ko" && \
+   printf '%s\n' "$_cpio_txt" | grep -q "gsp_ga10x.bin" && \
+   printf '%s\n' "$_cpio_txt" | grep -q "custom.dat"; then
+	pass "mkinitramfs bundles MODULES deps, nvidia firmware, and FILES"
+else
+	fail "mkinitramfs bundles MODULES deps, nvidia firmware, and FILES"
+fi
+
+# Verify curve-boot update auto-detects lowercase EFI/curve, preserves GRUB, and writes CMDLINE_EXTRA
+CURVE_BOOT_HELPER="$REPO_DIR/curve-boot-helper" \
+CURVE_BOOT_MOUNTINFO="$TMP/empty-mi" \
+	"$REPO_DIR/curve-boot" update --root "$MK_ROOT" >/dev/null 2>&1
+[ -f "$MK_EFI/EFI/curve/limine.conf" ] && pass "curve-boot update auto-detects existing EFI/curve case" || fail "curve-boot update auto-detects existing EFI/curve case"
+[ ! -d "$MK_EFI/EFI/Curve" ] && pass "curve-boot update does not create duplicate EFI/Curve" || fail "curve-boot update does not create duplicate EFI/Curve"
+[ "$(cat "$MK_EFI/EFI/GRUB/grubx64.efi")" = "HOSTGRUB_UNTOUCHED" ] && pass "curve-boot update leaves EFI/GRUB untouched" || fail "curve-boot update leaves EFI/GRUB untouched"
+mk_lconf=$(cat "$MK_EFI/EFI/curve/limine.conf")
+assert_contains "$mk_lconf" "UUID=99999999-8888-7777-6666-555555555555 rootfstype=kestrel rw nvidia_drm.modeset=1 nvidia_drm.fbdev=1" "curve-boot update writes fstab UUID and CMDLINE_EXTRA"
+assert_contains "$mk_lconf" "path: boot():/EFI/curve/vmlinuz-6.16.1-curve" "curve-boot update writes matching EFI/curve path"
+
+mk_status=$(CURVE_BOOT_MOUNTINFO="$TMP/empty-mi" "$REPO_DIR/curve-boot" status --root "$MK_ROOT")
+assert_contains "$mk_status" "UUID=99999999-8888-7777-6666-555555555555" "curve-boot status reports root UUID"
+assert_contains "$mk_status" "Bootloader ID  : curve" "curve-boot status reports auto-detected bootloader ID"
+assert_contains "$mk_status" "nvidia_drm.modeset=1 nvidia_drm.fbdev=1" "curve-boot status reports CMDLINE_EXTRA"
+
 # ---- 8. repoc-extra tests ----
 
 RE_REPO="$TMP/re-repo"
@@ -511,7 +580,7 @@ RE_CACHE="$TMP/re-cache"
 RE_BIN="$TMP/re-bin"
 RE_LOG="$TMP/re-log"
 RE_CONF="$TMP/re-repoc.conf"
-mkdir -p "$RE_REPO/gmake" "$RE_REPO/git" "$RE_REPO/nvidia-open" "$RE_REPO/nvidia-utils" "$RE_REPO/nvidia-settings" "$RE_BIN"
+mkdir -p "$RE_REPO/gmake" "$RE_REPO/git" "$RE_REPO/nvidia-open" "$RE_REPO/nvidia-modprobe" "$RE_REPO/nvidia-utils" "$RE_REPO/nvidia-settings" "$RE_BIN"
 
 cat > "$RE_CONF" <<'EOF'
 [options]
@@ -566,15 +635,27 @@ cat > "$RE_REPO/nvidia-open/nvidia-open.install" <<'EOF'
 post_install() { :; }
 EOF
 
+cat > "$RE_REPO/nvidia-modprobe/PKGBUILD" <<'EOF'
+pkgname=nvidia-modprobe
+pkgver=580.196.07
+pkgrel=2
+pkgdesc='NVIDIA modprobe helper'
+url='https://github.com/NVIDIA/nvidia-modprobe'
+arch='x86_64'
+license='GPL-2.0-only'
+depends='lovelibc'
+makedepends='gmake'
+EOF
+
 cat > "$RE_REPO/nvidia-utils/PKGBUILD" <<'EOF'
 pkgname=nvidia-utils
 pkgver=580.196.07
-pkgrel=1
+pkgrel=2
 pkgdesc='NVIDIA userspace libraries'
 url='https://www.nvidia.com/'
 arch='x86_64'
 license='LicenseRef-NVIDIA'
-depends='lovelibc nvidia-open'
+depends='lovelibc nvidia-open nvidia-modprobe'
 EOF
 
 cat > "$RE_REPO/nvidia-settings/PKGBUILD" <<'EOF'
@@ -601,9 +682,10 @@ re_sha() {
 	printf 'pkgbase\tpkgver\tpkgrel\tlicense\tpath\tpkgbuild_sha256\n'
 	printf 'git\t2.50.1\t1\tGPL-2.0-only\tgit/PKGBUILD\t%s\n' "$(re_sha "$RE_REPO/git/PKGBUILD")"
 	printf 'gmake\t4.4.1\t1\tGPL-3.0-or-later\tgmake/PKGBUILD\t%s\n' "$(re_sha "$RE_REPO/gmake/PKGBUILD")"
+	printf 'nvidia-modprobe\t580.196.07\t2\tGPL-2.0-only\tnvidia-modprobe/PKGBUILD\t%s\n' "$(re_sha "$RE_REPO/nvidia-modprobe/PKGBUILD")"
 	printf 'nvidia-open\t580.196.07\t1\tMIT AND GPL-2.0-only\tnvidia-open/PKGBUILD\t%s\n' "$(re_sha "$RE_REPO/nvidia-open/PKGBUILD")"
 	printf 'nvidia-settings\t580.196.07\t1\tGPL-2.0-only\tnvidia-settings/PKGBUILD\t%s\n' "$(re_sha "$RE_REPO/nvidia-settings/PKGBUILD")"
-	printf 'nvidia-utils\t580.196.07\t1\tLicenseRef-NVIDIA\tnvidia-utils/PKGBUILD\t%s\n' "$(re_sha "$RE_REPO/nvidia-utils/PKGBUILD")"
+	printf 'nvidia-utils\t580.196.07\t2\tLicenseRef-NVIDIA\tnvidia-utils/PKGBUILD\t%s\n' "$(re_sha "$RE_REPO/nvidia-utils/PKGBUILD")"
 } > "$RE_REPO/index.tsv"
 
 cat > "$RE_BIN/repoc" <<'EOF'
@@ -725,12 +807,13 @@ PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \
 	pass "repoc-extra fetches sibling .install scriptlet" || \
 	fail "repoc-extra fetches sibling .install scriptlet"
 _nopen_ln=$(grep -n "^BUILD nvidia-open$" "$RE_LOG" | cut -d: -f1)
+_nmodp_ln=$(grep -n "^BUILD nvidia-modprobe$" "$RE_LOG" | cut -d: -f1)
 _nutil_ln=$(grep -n "^BUILD nvidia-utils$" "$RE_LOG" | cut -d: -f1)
 _nset_ln=$(grep -n "^BUILD nvidia-settings$" "$RE_LOG" | cut -d: -f1)
-[ -n "$_nopen_ln" ] && [ -n "$_nutil_ln" ] && [ -n "$_nset_ln" ] && \
-	[ "$_nopen_ln" -lt "$_nutil_ln" ] && [ "$_nutil_ln" -lt "$_nset_ln" ] && \
-	pass "repoc-extra expands nvidia meta-alias in topological order" || \
-	fail "repoc-extra expands nvidia meta-alias in topological order"
+[ -n "$_nopen_ln" ] && [ -n "$_nmodp_ln" ] && [ -n "$_nutil_ln" ] && [ -n "$_nset_ln" ] && \
+	[ "$_nopen_ln" -lt "$_nutil_ln" ] && [ "$_nmodp_ln" -lt "$_nutil_ln" ] && [ "$_nutil_ln" -lt "$_nset_ln" ] && \
+	pass "repoc-extra expands nvidia meta-alias in topological order (including nvidia-modprobe)" || \
+	fail "repoc-extra expands nvidia meta-alias in topological order (including nvidia-modprobe)"
 
 : > "$RE_LOG"
 re_bld=$(PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \

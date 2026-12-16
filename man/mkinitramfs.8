@@ -1,0 +1,123 @@
+.\" SPDX-License-Identifier: 0BSD
+.\" Copyright (C) 2026 by buhflipexplode <buhflipexplode@proton.me>
+.Dd December 16, 2026
+.Dt MKINITRAMFS 8
+.Os
+.Sh NAME
+.Nm mkinitramfs
+.Nd generate Curve Linux initial ramdisk images
+.Sh SYNOPSIS
+.Nm
+.Fl P
+.Op Fl c Ar file
+.Op Fl r Ar dir
+.Op Fl -no-esp
+.Op Fl v
+.Nm
+.Op Fl k Ar kver
+.Op Fl g Ar output
+.Op Fl c Ar file
+.Op Fl r Ar dir
+.Op Fl v
+.Sh DESCRIPTION
+The
+.Nm
+utility generates a minimal Curve Linux initial ramdisk containing
+.Xr oksh 1 ,
+.Xr curio 1 ,
+and an
+.Pa /init
+script capable of resolving
+.Cm root=UUID=... ,
+.Cm LABEL=... ,
+.Cm PARTUUID=... ,
+and block device paths for KestrelFS and ext4 root filesystems.
+.Pp
+Configuration is read from
+.Pa /etc/mkinitramfs.conf .
+When
+.Ev MODULES
+is set,
+.Nm
+copies the requested kernel modules together with their recursive
+.Pa modules.dep
+dependencies,
+.Pa /etc/modprobe.d/*.conf ,
+and required firmware files from
+.Pa /usr/lib/firmware ,
+and loads them in early userspace before mounting the root filesystem.
+When
+.Ev FILES
+is set, the listed files are copied into the initramfs preserving paths.
+.Pp
+When invoked with
+.Fl P
+on a live system whose EFI System Partition is mounted,
+.Nm
+refreshes any matching initramfs image under
+.Pa /efi/EFI/curve
+or
+.Pa /efi/EFI/Curve ,
+or reminds the operator to run
+.Cm curve-boot update .
+.Pp
+The options are as follows:
+.Bl -tag -width Ds
+.It Fl c Ar file , Fl -config Ar file
+Read configuration from
+.Ar file
+instead of
+.Pa /etc/mkinitramfs.conf .
+.It Fl g Ar path , Fl o Ar path , Fl -output Ar path
+Write the generated initramfs archive to
+.Ar path .
+.It Fl h , Fl -help
+Display a usage summary and exit.
+.It Fl k Ar kver , Fl -kernel Ar kver
+Select the kernel version or tag (for example
+.Cm 6.16.1-curve )
+used to resolve modules and default output naming.
+.It Fl -no-esp
+Skip automatic ESP refresh during
+.Fl P .
+.It Fl P , Fl -all
+Regenerate initramfs images for all installed kernels under
+.Pa /boot/vmlinuz-*
+(or
+.Pa /usr/lib/modules/* ) .
+.It Fl r Ar dir , Fl -root Ar dir
+Operate on the Curve Linux tree rooted at
+.Ar dir
+instead of
+.Pa / .
+.It Fl v , Fl -verbose
+Print each included module, firmware blob, and custom file.
+.It Fl V , Fl -version
+Display version information and exit.
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /etc/mkinitramfs.conf
+Initramfs module, extra file, and compression configuration.
+.It Pa /etc/default/curve-boot
+Default ESP mount point and bootloader identifier.
+.It Pa /boot/initramfs- Ns Ar kver Ns Pa .img
+Default output image path for kernel
+.Ar kver .
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+Regenerate initramfs images for all installed kernels:
+.Pp
+.Dl # mkinitramfs -P
+.Pp
+Build an initramfs for a specific kernel version to a custom path:
+.Pp
+.Dl # mkinitramfs -k 6.16.1-curve -g /boot/initramfs-6.16.1-curve.img
+.Sh SEE ALSO
+.Xr curve-boot 8 ,
+.Xr curvestrap 8 ,
+.Xr genfstab 8
+.Sh AUTHORS
+.An buhflipexplode Aq Mt buhflipexplode@proton.me

@@ -2,32 +2,54 @@
 # SPDX-License-Identifier: 0BSD
 # Copyright (C) 2026 by buhflipexplode <buhflipexplode@proton.me>
 #
-# curve-boot: install Limine bootloader, UUID/KestrelFS/ext4 initramfs, and UEFI NVRAM entry.
+# curve-boot: install, update, and inspect Limine bootloader, initramfs, and UEFI entry.
 
 set -eu
 
 PROG="curve-boot"
-VERSION="0.3.0"
+VERSION="0.4.0"
 
+_selfdir=$(cd -- "$(dirname -- "$0")" && pwd -P)
 HELPER="${CURVE_BOOT_HELPER:-/usr/lib/curve-install-scripts/curve-boot-helper}"
-if [ ! -x "$HELPER" ]; then
-	_selfdir=$(cd -- "$(dirname -- "$0")" && pwd -P)
-	if [ -x "$_selfdir/curve-boot-helper" ]; then
-		HELPER="$_selfdir/curve-boot-helper"
+if [ ! -x "$HELPER" ] && [ -x "$_selfdir/curve-boot-helper" ]; then
+	HELPER="$_selfdir/curve-boot-helper"
+fi
+
+MKINITRAMFS="${CURVE_MKINITRAMFS:-}"
+if [ -z "$MKINITRAMFS" ]; then
+	if [ -x "$_selfdir/mkinitramfs" ]; then
+		MKINITRAMFS="$_selfdir/mkinitramfs"
+	elif [ -x /usr/bin/mkinitramfs ]; then
+		MKINITRAMFS="/usr/bin/mkinitramfs"
 	fi
 fi
+
+ESP_MOUNTED_BY_US=""
 
 note() { printf '%s: %s\n' "$PROG" "$*" >&2; }
 warn() { printf '%s: warning: %s\n' "$PROG" "$*" >&2; }
 die() { printf '%s: error: %s\n' "$PROG" "$*" >&2; exit 1; }
 
+cleanup_esp() {
+	if [ -n "$ESP_MOUNTED_BY_US" ]; then
+		umount "$ESP_MOUNTED_BY_US" 2>/dev/null || warn "failed to unmount $ESP_MOUNTED_BY_US"
+		ESP_MOUNTED_BY_US=""
+	fi
+}
+
+trap 'cleanup_esp' EXIT
+trap 'cleanup_esp; trap - INT; kill -INT $$' INT
+trap 'cleanup_esp; trap - TERM; kill -TERM $$' TERM
+
 usage() {
 	cat <<EOF
 usage: $PROG install --efi-directory=<dir> [--bootloader-id=<id>] [--root=<dir>] [--kernel=<path>] [--extra-cmdline=<args>] [--no-nvram]
        $PROG install --bios <disk> [--boot-directory=<dir>] [--root=<dir>] [--kernel=<path>] [--extra-cmdline=<args>]
-       $PROG mkinitramfs [--root=<dir>] --output=<path>
+       $PROG update [--efi-directory=<dir>] [--bootloader-id=<id>] [--root=<dir>] [--kernel=<path>] [--extra-cmdline=<args>]
+       $PROG status [--efi-directory=<dir>] [--bootloader-id=<id>] [--root=<dir>]
+       $PROG mkinitramfs [--root=<dir>] [--kernel=<kver>] --output=<path>
 
-Install Curve Linux's Limine bootloader and UUID/KestrelFS/ext4 initramfs.
+Install, update, and inspect Curve Linux's Limine bootloader and initramfs.
 EOF
 }
 
@@ -95,141 +117,231 @@ detect_mount_info() {
 	return 0
 }
 
+is_exact_mountpoint() {
+	_target=$1
+	_mi="${CURVE_BOOT_MOUNTINFO:-/proc/self/mountinfo}"
+	[ -r "$_mi" ] || return 1
+	awk -v mp="$_target" '$5 == mp { found = 1; exit } END { exit !found }' "$_mi" 2>/dev/null
+}
+
+read_fstab_root() {
+	_fstab="${1}/etc/fstab"
+	[ -r "$_fstab" ] || return 1
+	awk '
+		/^[[:space:]]*#/ || NF < 3 { next }
+		$2 == "/" { print $1 "\t" $3; exit }
+	' "$_fstab"
+}
+
+detect_root_spec_and_fs() {
+	_root_abs=$1
+	_root_pfx=$2
+	ROOT_DEV=""
+	ROOT_UUID=$OPT_ROOT_UUID
+	ROOT_FS=$OPT_ROOT_FSTYPE
+	ROOT_SPEC=""
+
+	if [ -z "$ROOT_UUID" ] || [ -z "$ROOT_FS" ]; then
+		if detect_mount_info "$_root_abs"; then
+			ROOT_DEV=$MOUNT_DEV
+			[ -n "$ROOT_FS" ] || ROOT_FS=$MOUNT_FS
+			if [ -z "$ROOT_UUID" ] && command -v blkid >/dev/null 2>&1; then
+				ROOT_UUID=$(blkid -s UUID -o value "$MOUNT_DEV" 2>/dev/null | sed -n '1p' || true)
+			fi
+		fi
+	fi
+
+	# Fall back to <root>/etc/fstab when mountinfo/blkid didn't yield UUID or fstype.
+	if [ -z "$ROOT_UUID" ] || [ -z "$ROOT_FS" ]; then
+		_fline=$(read_fstab_root "$_root_pfx" || true)
+		if [ -n "$_fline" ]; then
+			_fspec=$(printf '%s' "$_fline" | awk -F '	' '{print $1}')
+			_ffs=$(printf '%s' "$_fline" | awk -F '	' '{print $2}')
+			if [ -z "$ROOT_UUID" ]; then
+				case "$_fspec" in
+				UUID=*) ROOT_UUID=${_fspec#UUID=} ;;
+				/dev/*) [ -n "$ROOT_DEV" ] || ROOT_DEV=$_fspec ;;
+				esac
+			fi
+			[ -n "$ROOT_FS" ] || ROOT_FS=$_ffs
+		fi
+	fi
+
+	if [ -n "$ROOT_UUID" ]; then
+		ROOT_SPEC="UUID=$ROOT_UUID"
+	elif [ -n "$ROOT_DEV" ]; then
+		ROOT_SPEC="$ROOT_DEV"
+	fi
+	[ -n "$ROOT_FS" ] || ROOT_FS="kestrel"
+}
+
+load_boot_defaults() {
+	_pfx=$1
+	CFG_EFI_DIR="/efi"
+	CFG_BOOT_ID="curve"
+	CFG_CMDLINE_EXTRA=""
+	CFG_FILE="${_pfx}/etc/default/curve-boot"
+	if [ -r "$CFG_FILE" ]; then
+		EFI_DIR="$CFG_EFI_DIR"
+		BOOTLOADER_ID="$CFG_BOOT_ID"
+		CMDLINE_EXTRA="$CFG_CMDLINE_EXTRA"
+		# shellcheck disable=SC1090
+		. "$CFG_FILE"
+		CFG_EFI_DIR=${EFI_DIR:-/efi}
+		CFG_BOOT_ID=${BOOTLOADER_ID:-curve}
+		CFG_CMDLINE_EXTRA=${CMDLINE_EXTRA:-}
+	fi
+}
+
+detect_bootloader_id() {
+	_efidir=$1
+	_want=$2
+	_explicit=$3
+	if [ "$_explicit" -eq 1 ]; then
+		printf '%s' "$_want"
+		return 0
+	fi
+	if [ -d "${_efidir%/}/EFI/${_want}" ]; then
+		printf '%s' "$_want"
+		return 0
+	fi
+	if [ -d "${_efidir%/}/EFI/curve" ]; then
+		printf '%s' "curve"
+		return 0
+	fi
+	if [ -d "${_efidir%/}/EFI/Curve" ]; then
+		printf '%s' "Curve"
+		return 0
+	fi
+	printf '%s' "$_want"
+}
+
+find_esp_device() {
+	_pfx=$1
+	_efidir=$2
+	if [ -r "${_pfx}/etc/fstab" ]; then
+		_fdev=$(awk -v mp="$_efidir" '
+			/^[[:space:]]*#/ || NF < 3 { next }
+			$2 == mp { print $1; exit }
+		' "${_pfx}/etc/fstab")
+		if [ -n "$_fdev" ]; then
+			case "$_fdev" in
+			UUID=*)
+				if command -v blkid >/dev/null 2>&1; then
+					_res=$(blkid -U "${_fdev#UUID=}" 2>/dev/null || true)
+					[ -n "$_res" ] && { printf '%s' "$_res"; return 0; }
+				fi
+				;;
+			/dev/*)
+				[ -b "$_fdev" ] && { printf '%s' "$_fdev"; return 0; }
+				;;
+			esac
+		fi
+	fi
+	if command -v blkid >/dev/null 2>&1; then
+		_esp=$(blkid -t PARTTYPE=c12a7328-f81f-11d2-ba4b-00a0c93ec93b -o device 2>/dev/null | sed -n '1p' || true)
+		if [ -n "$_esp" ] && [ -b "$_esp" ]; then
+			printf '%s' "$_esp"
+			return 0
+		fi
+		_esp=$(blkid 2>/dev/null | awk -F: 'tolower($0) ~ /c12a7328-f81f-11d2-ba4b-00a0c93ec93b/ { print $1; exit }' || true)
+		if [ -n "$_esp" ] && [ -b "$_esp" ]; then
+			printf '%s' "$_esp"
+			return 0
+		fi
+	fi
+	return 1
+}
+
+ensure_esp_mounted() {
+	_pfx=$1
+	_efidir=$2
+	if [ -d "${_efidir%/}/EFI" ]; then
+		return 0
+	fi
+	if [ -n "${CURVE_BOOT_NO_AUTOMOUNT:-}" ]; then
+		return 1
+	fi
+	mkdir -p "$_efidir" 2>/dev/null || return 1
+	if [ -z "$_pfx" ] && mount "$_efidir" 2>/dev/null; then
+		if [ -d "${_efidir%/}/EFI" ]; then
+			ESP_MOUNTED_BY_US=$_efidir
+			return 0
+		fi
+		umount "$_efidir" 2>/dev/null || true
+	fi
+	_espdev=$(find_esp_device "$_pfx" "$_efidir" || true)
+	if [ -n "$_espdev" ]; then
+		if mount -t vfat "$_espdev" "$_efidir" 2>/dev/null; then
+			ESP_MOUNTED_BY_US=$_efidir
+			return 0
+		fi
+	fi
+	return 1
+}
+
+extract_existing_extra_cmdline() {
+	_lconf=$1
+	[ -r "$_lconf" ] || return 0
+	_raw=$(awk '
+		/^[[:space:]]*cmdline:[[:space:]]*/ {
+			sub(/^[[:space:]]*cmdline:[[:space:]]*/, "")
+			print
+			exit
+		}
+	' "$_lconf")
+	[ -n "$_raw" ] || return 0
+	_out=""
+	set -f
+	# shellcheck disable=SC2086
+	for _tok in $_raw; do
+		case "$_tok" in
+		root=*|rootfstype=*|rw|ro) continue ;;
+		*) _out="${_out}${_out:+ }${_tok}" ;;
+		esac
+	done
+	set +f
+	printf '%s' "$_out"
+}
+
+write_limine_efi_conf() {
+	_confpath=$1
+	_bootid=$2
+	_kbase=$3
+	_iname=$4
+	_cmdline=$5
+	cat > "$_confpath" <<EOF
+timeout: 3
+
+/Curve Linux (${_kbase})
+    protocol: linux
+    path: boot():/EFI/${_bootid}/${_kbase}
+    module_path: boot():/EFI/${_bootid}/${_iname}
+    cmdline: ${_cmdline}
+
+/Curve Linux (${_kbase}, Pixman Software Fallback)
+    protocol: linux
+    path: boot():/EFI/${_bootid}/${_kbase}
+    module_path: boot():/EFI/${_bootid}/${_iname}
+    cmdline: ${_cmdline} curve.renderer=pixman
+EOF
+}
+
 build_initramfs() {
 	_pfx=$1
 	_out=$2
-	[ -x "$HELPER" ] || die "curve-boot-helper not found: $HELPER"
+	_kver=${3:-}
+	_root_arg=${_pfx:-/}
 
-	_stage=$(mktemp -d "${TMPDIR:-/tmp}/curve-initrd.XXXXXX")
-	trap 'rm -rf "$_stage"' EXIT INT TERM
-
-	mkdir -p "$_stage/bin" "$_stage/sbin" "$_stage/usr/bin" "$_stage/usr/sbin" \
-		"$_stage/usr/lib" "$_stage/lib" "$_stage/proc" "$_stage/sys" \
-		"$_stage/dev" "$_stage/newroot" "$_stage/run" "$_stage/tmp"
-
-	_libc="${_pfx}/usr/lib/libc.so"
-	[ -f "$_libc" ] || _libc="/usr/lib/libc.so"
-	[ -f "$_libc" ] || _libc="/lib/libc.so"
-	[ -f "$_libc" ] || die "cannot locate lovelibc libc.so"
-	cp -L "$_libc" "$_stage/usr/lib/libc.so"
-	chmod 0755 "$_stage/usr/lib/libc.so"
-	ln -sf ../usr/lib/libc.so "$_stage/lib/ld-musl-x86_64.so.1"
-	ln -sf libc.so "$_stage/usr/lib/ld-musl-x86_64.so.1"
-
-	_curio="${_pfx}/usr/bin/curio"
-	[ -x "$_curio" ] || _curio="/usr/bin/curio"
-	[ -x "$_curio" ] || _curio="/bin/curio"
-	[ -x "$_curio" ] || die "cannot locate curio binary"
-	cp -L "$_curio" "$_stage/usr/bin/curio"
-	chmod 0755 "$_stage/usr/bin/curio"
-
-	_oksh="${_pfx}/usr/bin/oksh"
-	[ -x "$_oksh" ] || _oksh="/usr/bin/oksh"
-	[ -x "$_oksh" ] || _oksh="/bin/oksh"
-	[ -x "$_oksh" ] || _oksh="/bin/sh"
-	[ -x "$_oksh" ] || die "cannot locate oksh binary"
-	cp -L "$_oksh" "$_stage/usr/bin/oksh"
-	chmod 0755 "$_stage/usr/bin/oksh"
-	ln -sf ../usr/bin/oksh "$_stage/bin/sh"
-
-	for _app in blkid cat echo fstype ls mkdir mknod modprobe mount readlink sed sleep switch_root test tr umount; do
-		ln -sf curio "$_stage/usr/bin/$_app"
-		ln -sf ../usr/bin/curio "$_stage/bin/$_app"
-	done
-	for _sapp in blkid mount switch_root umount modprobe; do
-		ln -sf ../usr/bin/curio "$_stage/sbin/$_sapp"
-	done
-
-	cat > "$_stage/init" <<'INITEOF'
-#!/bin/sh
-export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-mount -t proc proc /proc
-mount -t sysfs sysfs /sys
-mount -t devtmpfs devtmpfs /dev
-
-ROOT_SPEC=""
-ROOT_FSTYPE=""
-ROOT_RW="rw"
-INIT_BIN="/sbin/init"
-
-for arg in $(cat /proc/cmdline); do
-	case "$arg" in
-	root=*) ROOT_SPEC=${arg#root=} ;;
-	rootfstype=*) ROOT_FSTYPE=${arg#rootfstype=} ;;
-	init=*) INIT_BIN=${arg#init=} ;;
-	ro) ROOT_RW="ro" ;;
-	rw) ROOT_RW="rw" ;;
-	esac
-done
-
-resolve_root() {
-	case "$1" in
-	UUID=*)
-		blkid -U "${1#UUID=}" 2>/dev/null || true
-		;;
-	LABEL=*)
-		blkid -L "${1#LABEL=}" 2>/dev/null || true
-		;;
-	PARTUUID=*)
-		_want=${1#PARTUUID=}
-		for _u in /sys/class/block/*/uevent; do
-			[ -r "$_u" ] || continue
-			if grep -qi "^PARTUUID=${_want}$" "$_u" 2>/dev/null; then
-				_d=${_u%/uevent}
-				printf '/dev/%s\n' "${_d##*/}"
-				return 0
-			fi
-		done
-		;;
-	/dev/*)
-		[ -b "$1" ] && printf '%s\n' "$1"
-		;;
-	esac
-}
-
-DEV=""
-_tries=0
-while [ $_tries -lt 50 ]; do
-	DEV=$(resolve_root "$ROOT_SPEC")
-	if [ -n "$DEV" ] && [ -b "$DEV" ]; then
-		break
+	if [ -x "$MKINITRAMFS" ]; then
+		if [ -n "$_kver" ]; then
+			CURVE_BOOT_HELPER="$HELPER" "$MKINITRAMFS" --root "$_root_arg" -k "$_kver" -g "$_out" --no-esp
+		else
+			CURVE_BOOT_HELPER="$HELPER" "$MKINITRAMFS" --root "$_root_arg" -g "$_out" --no-esp
+		fi
+		return 0
 	fi
-	sleep 0.2 2>/dev/null || sleep 1
-	_tries=$((_tries + 1))
-done
-
-if [ -z "$DEV" ] || [ ! -b "$DEV" ]; then
-	echo "curve-initramfs: root device not found: $ROOT_SPEC" >&2
-	exec /bin/sh
-fi
-
-if [ -z "$ROOT_FSTYPE" ]; then
-	ROOT_FSTYPE=$(fstype "$DEV" 2>/dev/null || blkid -o value -s TYPE "$DEV" 2>/dev/null || true)
-fi
-[ -n "$ROOT_FSTYPE" ] || ROOT_FSTYPE="kestrel"
-
-if ! mount -t "$ROOT_FSTYPE" -o "$ROOT_RW" "$DEV" /newroot; then
-	echo "curve-initramfs: failed to mount $DEV ($ROOT_FSTYPE) on /newroot" >&2
-	exec /bin/sh
-fi
-
-umount /dev 2>/dev/null || true
-umount /sys 2>/dev/null || true
-umount /proc 2>/dev/null || true
-exec switch_root /newroot "$INIT_BIN"
-INITEOF
-	chmod 0755 "$_stage/init"
-
-	mkdir -p "$(dirname -- "$_out")"
-	if command -v zstd >/dev/null 2>&1; then
-		"$HELPER" cpio "$_stage" - | zstd -q -f -19 -T1 -o "$_out"
-	elif command -v gzip >/dev/null 2>&1; then
-		"$HELPER" cpio "$_stage" - | gzip -9 > "$_out"
-	else
-		"$HELPER" cpio "$_stage" "$_out"
-	fi
-	rm -rf "$_stage"
-	trap - EXIT INT TERM
+	die "mkinitramfs helper not found"
 }
 
 register_efi_nvram() {
@@ -284,12 +396,14 @@ shift
 OPT_MODE=""
 OPT_EFI_DIR=""
 OPT_BOOT_ID="Curve"
+OPT_BOOT_ID_SET=0
 OPT_BIOS_DISK=""
 OPT_BOOT_DIR="/boot"
 OPT_ROOT="/"
 OPT_KERNEL=""
 OPT_OUTPUT=""
 OPT_EXTRA_CMDLINE=""
+OPT_EXTRA_CMDLINE_SET=0
 OPT_ROOT_UUID=""
 OPT_ROOT_FSTYPE=""
 OPT_NO_NVRAM=0
@@ -300,8 +414,8 @@ while [ $# -gt 0 ]; do
 	-V|--version) printf '%s %s\n' "$PROG" "$VERSION"; exit 0 ;;
 	--efi-directory=*) OPT_MODE="efi"; OPT_EFI_DIR=${1#*=}; shift ;;
 	--efi-directory) [ $# -ge 2 ] || die "missing arg for --efi-directory"; OPT_MODE="efi"; OPT_EFI_DIR=$2; shift 2 ;;
-	--bootloader-id=*) OPT_BOOT_ID=${1#*=}; shift ;;
-	--bootloader-id) [ $# -ge 2 ] || die "missing arg for --bootloader-id"; OPT_BOOT_ID=$2; shift 2 ;;
+	--bootloader-id=*) OPT_BOOT_ID=${1#*=}; OPT_BOOT_ID_SET=1; shift ;;
+	--bootloader-id) [ $# -ge 2 ] || die "missing arg for --bootloader-id"; OPT_BOOT_ID=$2; OPT_BOOT_ID_SET=1; shift 2 ;;
 	--bios=*) OPT_MODE="bios"; OPT_BIOS_DISK=${1#*=}; shift ;;
 	--bios) [ $# -ge 2 ] || die "missing arg for --bios"; OPT_MODE="bios"; OPT_BIOS_DISK=$2; shift 2 ;;
 	--boot-directory=*) OPT_BOOT_DIR=${1#*=}; shift ;;
@@ -312,8 +426,8 @@ while [ $# -gt 0 ]; do
 	--kernel) [ $# -ge 2 ] || die "missing arg for --kernel"; OPT_KERNEL=$2; shift 2 ;;
 	--output=*) OPT_OUTPUT=${1#*=}; shift ;;
 	--output) [ $# -ge 2 ] || die "missing arg for --output"; OPT_OUTPUT=$2; shift 2 ;;
-	--extra-cmdline=*) OPT_EXTRA_CMDLINE=${1#*=}; shift ;;
-	--extra-cmdline) [ $# -ge 2 ] || die "missing arg for --extra-cmdline"; OPT_EXTRA_CMDLINE=$2; shift 2 ;;
+	--extra-cmdline=*) OPT_EXTRA_CMDLINE=${1#*=}; OPT_EXTRA_CMDLINE_SET=1; shift ;;
+	--extra-cmdline) [ $# -ge 2 ] || die "missing arg for --extra-cmdline"; OPT_EXTRA_CMDLINE=$2; OPT_EXTRA_CMDLINE_SET=1; shift 2 ;;
 	--root-uuid=*) OPT_ROOT_UUID=${1#*=}; shift ;;
 	--root-uuid) [ $# -ge 2 ] || die "missing arg for --root-uuid"; OPT_ROOT_UUID=$2; shift 2 ;;
 	--root-fstype=*) OPT_ROOT_FSTYPE=${1#*=}; shift ;;
@@ -328,42 +442,140 @@ if [ "$ROOT_ABS" = "/" ]; then ROOT_PFX=""; else ROOT_PFX=$ROOT_ABS; fi
 
 if [ "$SUBCMD" = "mkinitramfs" ]; then
 	[ -n "$OPT_OUTPUT" ] || OPT_OUTPUT="${ROOT_PFX}/boot/initramfs-curve.img"
-	build_initramfs "$ROOT_PFX" "$OPT_OUTPUT"
+	build_initramfs "$ROOT_PFX" "$OPT_OUTPUT" "$OPT_KERNEL"
 	note "generated initramfs: $OPT_OUTPUT"
 	exit 0
 fi
 
-[ "$SUBCMD" = "install" ] || die "unknown subcommand: $SUBCMD (expected install or mkinitramfs)"
+if [ "$SUBCMD" = "status" ]; then
+	load_boot_defaults "$ROOT_PFX"
+	[ -n "$OPT_EFI_DIR" ] || OPT_EFI_DIR=$CFG_EFI_DIR
+	if [ "$OPT_BOOT_ID_SET" -eq 0 ]; then
+		OPT_BOOT_ID=$CFG_BOOT_ID
+	fi
+
+	detect_root_spec_and_fs "$ROOT_ABS" "$ROOT_PFX"
+	printf 'Root           : %s\n' "$ROOT_ABS"
+	printf 'Root Device    : %s\n' "${ROOT_DEV:-unknown}"
+	printf 'Root Spec      : %s\n' "${ROOT_SPEC:-unknown}"
+	printf 'Root FSType    : %s\n' "$ROOT_FS"
+
+	_klist=""
+	for _k in "${ROOT_PFX}/boot"/vmlinuz-*; do
+		[ -f "$_k" ] && _klist="${_klist}${_klist:+ }${_k##*/}"
+	done
+	printf 'Kernels        : %s\n' "${_klist:-none}"
+
+	_ilist=""
+	for _i in "${ROOT_PFX}/boot"/initramfs-*; do
+		[ -f "$_i" ] && _ilist="${_ilist}${_ilist:+ }${_i##*/}"
+	done
+	printf 'Initramfs      : %s\n' "${_ilist:-none}"
+
+	_esp_state="not mounted"
+	if is_exact_mountpoint "$OPT_EFI_DIR" || [ -d "${OPT_EFI_DIR%/}/EFI" ]; then
+		_esp_state="available"
+		is_exact_mountpoint "$OPT_EFI_DIR" && _esp_state="mounted"
+	fi
+	_eff_id=$(detect_bootloader_id "$OPT_EFI_DIR" "$OPT_BOOT_ID" "$OPT_BOOT_ID_SET")
+	_esub="${OPT_EFI_DIR%/}/EFI/${_eff_id}"
+	printf 'ESP Directory  : %s (%s)\n' "$OPT_EFI_DIR" "$_esp_state"
+	printf 'Bootloader ID  : %s\n' "$_eff_id"
+	printf 'ESP Path       : %s\n' "$_esub"
+	printf 'Config File    : %s (%s)\n' "$CFG_FILE" "$([ -r "$CFG_FILE" ] && echo present || echo default)"
+	printf 'CMDLINE_EXTRA  : %s\n' "${CFG_CMDLINE_EXTRA:-<none>}"
+
+	if [ -r "$_esub/limine.conf" ]; then
+		_lcmd=$(awk '/^[[:space:]]*cmdline:[[:space:]]*/ { sub(/^[[:space:]]*cmdline:[[:space:]]*/, ""); print; exit }' "$_esub/limine.conf")
+		printf 'Limine Cmdline : %s\n' "${_lcmd:-<none>}"
+	else
+		printf 'Limine Cmdline : <unavailable>\n'
+	fi
+
+	if [ "$ROOT_ABS" = "/" ] && [ -r /proc/cmdline ]; then
+		printf 'Active Cmdline : %s\n' "$(cat /proc/cmdline)"
+	fi
+	exit 0
+fi
+
+if [ "$SUBCMD" = "update" ]; then
+	load_boot_defaults "$ROOT_PFX"
+	[ -n "$OPT_EFI_DIR" ] || OPT_EFI_DIR=$CFG_EFI_DIR
+	if [ "$OPT_BOOT_ID_SET" -eq 0 ]; then
+		OPT_BOOT_ID=$CFG_BOOT_ID
+	fi
+
+	ensure_esp_mounted "$ROOT_PFX" "$OPT_EFI_DIR" || \
+		die "EFI System Partition not mounted or accessible at $OPT_EFI_DIR"
+
+	EFF_ID=$(detect_bootloader_id "$OPT_EFI_DIR" "$OPT_BOOT_ID" "$OPT_BOOT_ID_SET")
+	EFI_SUB="${OPT_EFI_DIR%/}/EFI/${EFF_ID}"
+	mkdir -p "$EFI_SUB"
+
+	KERNEL_PATH=$(find_kernel "$ROOT_PFX")
+	KERNEL_BASE=$(basename "$KERNEL_PATH")
+	KVER_TAG=${KERNEL_BASE#vmlinuz-}
+	INITRD_NAME="initramfs-${KVER_TAG}.img"
+	INITRD_BOOT="${ROOT_PFX}/boot/${INITRD_NAME}"
+
+	detect_root_spec_and_fs "$ROOT_ABS" "$ROOT_PFX"
+	[ -n "$ROOT_SPEC" ] || die "could not detect root UUID or device for $ROOT_ABS (pass --root-uuid=...)"
+
+	EXTRA_ARGS=""
+	if [ "$OPT_EXTRA_CMDLINE_SET" -eq 1 ]; then
+		EXTRA_ARGS=$OPT_EXTRA_CMDLINE
+	elif [ -n "$CFG_CMDLINE_EXTRA" ]; then
+		EXTRA_ARGS=$CFG_CMDLINE_EXTRA
+	elif [ -r "$EFI_SUB/limine.conf" ]; then
+		EXTRA_ARGS=$(extract_existing_extra_cmdline "$EFI_SUB/limine.conf")
+	fi
+
+	CMDLINE="root=${ROOT_SPEC} rootfstype=${ROOT_FS} rw"
+	[ -n "$EXTRA_ARGS" ] && CMDLINE="${CMDLINE} ${EXTRA_ARGS}"
+
+	note "regenerating initramfs ${INITRD_BOOT} for ${ROOT_SPEC} (${ROOT_FS})"
+	build_initramfs "$ROOT_PFX" "$INITRD_BOOT" "$KVER_TAG"
+
+	LIMINE_SHARE="${ROOT_PFX}/usr/share/limine"
+	[ -d "$LIMINE_SHARE" ] || LIMINE_SHARE="/usr/share/limine"
+	if [ -f "$LIMINE_SHARE/BOOTX64.EFI" ]; then
+		cp -f "$LIMINE_SHARE/BOOTX64.EFI" "$EFI_SUB/BOOTX64.EFI"
+	elif [ ! -f "$EFI_SUB/BOOTX64.EFI" ]; then
+		warn "Limine BOOTX64.EFI not found in $LIMINE_SHARE or $EFI_SUB"
+	fi
+	cp -f "$KERNEL_PATH" "$EFI_SUB/$KERNEL_BASE"
+	cp -f "$INITRD_BOOT" "$EFI_SUB/$INITRD_NAME"
+
+	write_limine_efi_conf "$EFI_SUB/limine.conf" "$EFF_ID" "$KERNEL_BASE" "$INITRD_NAME" "$CMDLINE"
+	note "updated UEFI Limine files and limine.conf in $EFI_SUB (NVRAM and other bootloaders untouched)"
+	exit 0
+fi
+
+[ "$SUBCMD" = "install" ] || die "unknown subcommand: $SUBCMD (expected install, update, status, or mkinitramfs)"
 [ -n "$OPT_MODE" ] || die "specify --efi-directory=<dir> or --bios <disk>"
 
 KERNEL_PATH=$(find_kernel "$ROOT_PFX")
 KERNEL_BASE=$(basename "$KERNEL_PATH")
-INITRD_NAME="initramfs-${KERNEL_BASE#vmlinuz-}.img"
+KVER_TAG=${KERNEL_BASE#vmlinuz-}
+INITRD_NAME="initramfs-${KVER_TAG}.img"
 INITRD_BOOT="${ROOT_PFX}/boot/${INITRD_NAME}"
 
-# Detect root UUID and fstype
-ROOT_UUID=$OPT_ROOT_UUID
-ROOT_FS=$OPT_ROOT_FSTYPE
-if [ -z "$ROOT_UUID" ] || [ -z "$ROOT_FS" ]; then
-	if detect_mount_info "$ROOT_ABS"; then
-		[ -n "$ROOT_FS" ] || ROOT_FS=$MOUNT_FS
-		if [ -z "$ROOT_UUID" ] && command -v blkid >/dev/null 2>&1; then
-			ROOT_UUID=$(blkid -s UUID -o value "$MOUNT_DEV" 2>/dev/null | sed -n '1p' || true)
-		fi
-		[ -n "$ROOT_UUID" ] && ROOT_SPEC="UUID=$ROOT_UUID" || ROOT_SPEC="$MOUNT_DEV"
-	else
-		[ -n "$ROOT_UUID" ] && ROOT_SPEC="UUID=$ROOT_UUID" || die "could not detect root block device for $ROOT_ABS (pass --root-uuid=...)"
-	fi
-else
-	ROOT_SPEC="UUID=$ROOT_UUID"
+detect_root_spec_and_fs "$ROOT_ABS" "$ROOT_PFX"
+[ -n "$ROOT_SPEC" ] || die "could not detect root block device for $ROOT_ABS (pass --root-uuid=...)"
+
+load_boot_defaults "$ROOT_PFX"
+EXTRA_ARGS=""
+if [ "$OPT_EXTRA_CMDLINE_SET" -eq 1 ]; then
+	EXTRA_ARGS=$OPT_EXTRA_CMDLINE
+elif [ -n "$CFG_CMDLINE_EXTRA" ]; then
+	EXTRA_ARGS=$CFG_CMDLINE_EXTRA
 fi
-[ -n "$ROOT_FS" ] || ROOT_FS="kestrel"
 
 CMDLINE="root=${ROOT_SPEC} rootfstype=${ROOT_FS} rw"
-[ -n "$OPT_EXTRA_CMDLINE" ] && CMDLINE="${CMDLINE} ${OPT_EXTRA_CMDLINE}"
+[ -n "$EXTRA_ARGS" ] && CMDLINE="${CMDLINE} ${EXTRA_ARGS}"
 
 note "building initramfs ${INITRD_BOOT} for ${ROOT_SPEC} (${ROOT_FS})"
-build_initramfs "$ROOT_PFX" "$INITRD_BOOT"
+build_initramfs "$ROOT_PFX" "$INITRD_BOOT" "$KVER_TAG"
 
 LIMINE_SHARE="${ROOT_PFX}/usr/share/limine"
 [ -d "$LIMINE_SHARE" ] || LIMINE_SHARE="/usr/share/limine"
@@ -378,15 +590,7 @@ if [ "$OPT_MODE" = "efi" ]; then
 	cp -f "$KERNEL_PATH" "$EFI_SUB/$KERNEL_BASE"
 	cp -f "$INITRD_BOOT" "$EFI_SUB/$INITRD_NAME"
 
-	cat > "$EFI_SUB/limine.conf" <<EOF
-timeout: 3
-
-/Curve Linux (${KERNEL_BASE})
-    protocol: linux
-    path: boot():/EFI/${OPT_BOOT_ID}/${KERNEL_BASE}
-    module_path: boot():/EFI/${OPT_BOOT_ID}/${INITRD_NAME}
-    cmdline: ${CMDLINE}
-EOF
+	write_limine_efi_conf "$EFI_SUB/limine.conf" "$OPT_BOOT_ID" "$KERNEL_BASE" "$INITRD_NAME" "$CMDLINE"
 	note "installed UEFI Limine files to $EFI_SUB"
 
 	if [ "$OPT_NO_NVRAM" -eq 0 ]; then

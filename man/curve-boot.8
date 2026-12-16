@@ -1,0 +1,116 @@
+.\" SPDX-License-Identifier: 0BSD
+.\" Copyright (C) 2026 by buhflipexplode <buhflipexplode@proton.me>
+.Dd December 16, 2026
+.Dt CURVE-BOOT 8
+.Os
+.Sh NAME
+.Nm curve-boot
+.Nd install, update, and inspect Curve Linux Limine boot configuration
+.Sh SYNOPSIS
+.Nm
+.Cm install
+.Fl -efi-directory Ar dir
+.Op Fl -bootloader-id Ar id
+.Op Fl -root Ar dir
+.Op Fl -kernel Ar path
+.Op Fl -extra-cmdline Ar args
+.Op Fl -no-nvram
+.Nm
+.Cm install
+.Fl -bios Ar disk
+.Op Fl -boot-directory Ar dir
+.Op Fl -root Ar dir
+.Op Fl -kernel Ar path
+.Op Fl -extra-cmdline Ar args
+.Nm
+.Cm update
+.Op Fl -efi-directory Ar dir
+.Op Fl -bootloader-id Ar id
+.Op Fl -root Ar dir
+.Op Fl -kernel Ar path
+.Op Fl -extra-cmdline Ar args
+.Nm
+.Cm status
+.Op Fl -efi-directory Ar dir
+.Op Fl -bootloader-id Ar id
+.Op Fl -root Ar dir
+.Nm
+.Cm mkinitramfs
+.Op Fl -root Ar dir
+.Op Fl -output Ar path
+.Sh DESCRIPTION
+The
+.Nm
+utility manages Curve Linux's Limine bootloader installation, initramfs
+generation via
+.Xr mkinitramfs 8 ,
+and UEFI/BIOS boot configuration.
+.Pp
+The subcommands are as follows:
+.Bl -tag -width Ds
+.It Cm install
+Install Limine, generate an initramfs, write
+.Pa limine.conf ,
+and (in UEFI mode unless
+.Fl -no-nvram
+is given) register a UEFI NVRAM boot entry.
+.It Cm update
+Regenerate the initramfs for the installed kernel, copy
+.Pa BOOTX64.EFI ,
+kernel, and initramfs into
+.Pa <EFI_DIR>/EFI/<BOOTLOADER_ID>/ ,
+and regenerate
+.Pa limine.conf
+incorporating
+.Ev CMDLINE_EXTRA
+from
+.Pa /etc/default/curve-boot .
+Existing
+.Pa EFI/curve
+versus
+.Pa EFI/Curve
+directory casing is auto-detected, and if the EFI System Partition is not
+mounted it is temporarily mounted from
+.Pa /etc/fstab
+or by GPT ESP partition type GUID and unmounted on exit.
+.Cm update
+never modifies other bootloaders (such as
+.Pa EFI/GRUB )
+and never alters UEFI NVRAM
+.Cm BootOrder .
+.It Cm status
+Display root filesystem UUID and type, installed kernel and initramfs images,
+ESP mount and bootloader directory status, and configured and active kernel
+command lines.
+.It Cm mkinitramfs
+Build a standalone initramfs image via
+.Xr mkinitramfs 8 .
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /etc/default/curve-boot
+Default
+.Ev EFI_DIR ,
+.Ev BOOTLOADER_ID ,
+and
+.Ev CMDLINE_EXTRA
+settings.
+.It Pa /etc/mkinitramfs.conf
+Initramfs module, file, and compression configuration.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+Update the initramfs, kernel, and Limine configuration on the ESP:
+.Pp
+.Dl # curve-boot update
+.Pp
+Inspect current bootloader and kernel status:
+.Pp
+.Dl $ curve-boot status
+.Sh SEE ALSO
+.Xr curvestrap 8 ,
+.Xr genfstab 8 ,
+.Xr mkinitramfs 8
+.Sh AUTHORS
+.An buhflipexplode Aq Mt buhflipexplode@proton.me

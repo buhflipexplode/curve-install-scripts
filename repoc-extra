@@ -8,7 +8,7 @@
 set -eu
 
 PROG="repoc-extra"
-VERSION="0.3.0"
+VERSION="0.4.0"
 
 DEFAULT_URL="https://huggingface.co/datasets/buhflipexplode/extra"
 SYS_CACHE="/var/cache/repoc/extra"
@@ -67,7 +67,7 @@ Commands:
   install <pkg>...      Resolve dependencies, build, and install extra recipes
 
 Meta-aliases:
-  nvidia                Expands to: nvidia-open nvidia-utils nvidia-settings
+  nvidia                Expands to: nvidia-open nvidia-modprobe nvidia-utils nvidia-settings
 
 Options:
   -C, --cache <dir>     Override recipe cache directory
@@ -203,11 +203,35 @@ run_as_root() {
 	fi
 }
 
+sync_user_build_log() {
+	_ulog=""
+	if [ -n "${XDG_STATE_HOME:-}" ]; then
+		_ulog="${XDG_STATE_HOME%/}/repoc-build.log"
+	elif [ -n "${HOME:-}" ]; then
+		_ulog="${HOME%/}/.local/state/repoc-build.log"
+	fi
+	[ -n "$_ulog" ] && [ -r "$_ulog" ] && [ -s "$_ulog" ] || return 0
+	[ "${REPOC_EXTRA_SUDO:-}" != "none" ] || [ "$(id -u)" -eq 0 ] || return 0
+	_slog="${REPOC_BUILD_SYS_LOG:-/var/log/repoc-build.log}"
+	run_as_root sh -c '
+		ulog=$1 slog=$2
+		mkdir -p "$(dirname -- "$slog")" 2>/dev/null || exit 0
+		[ -f "$slog" ] || : > "$slog"
+		chmod 0644 "$slog" 2>/dev/null || true
+		while IFS= read -r line; do
+			[ -n "$line" ] || continue
+			if ! grep -qxF -- "$line" "$slog" 2>/dev/null; then
+				printf "%s\n" "$line" >> "$slog"
+			fi
+		done < "$ulog"
+	' repoc-extra-logsync "$_ulog" "$_slog" >/dev/null 2>&1 || true
+}
+
 expand_aliases() {
 	for _a in "$@"; do
 		case "$_a" in
 		nvidia)
-			printf '%s\n' nvidia-open nvidia-utils nvidia-settings
+			printf '%s\n' nvidia-open nvidia-modprobe nvidia-utils nvidia-settings
 			;;
 		*)
 			printf '%s\n' "$_a"
@@ -761,6 +785,7 @@ do_build_or_install() {
 			else
 				run_as_root repoc --config "$INSTALL_CONF" -U $_built_files
 			fi
+			sync_user_build_log
 		else
 			for _pf in $_plist; do
 				printf '%s/%s\n' "$_pkgdest" "$_pf"
