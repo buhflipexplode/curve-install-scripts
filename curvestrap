@@ -7,7 +7,7 @@
 set -eu
 
 PROG="curvestrap"
-VERSION="0.6.1"
+VERSION="0.6.2"
 
 DEFAULT_MIRROR='https://huggingface.co/datasets/buhflipexplode/curve-bin/resolve/main/packages/$arch'
 
@@ -21,7 +21,7 @@ samurai byacc om4 flex slibtool pkgconf linux-api-headers python perl libelf \
 libffi bc file msgc"
 
 GUI_CORE_PKGS="seatd dbus mesa wlroots curvewm foot fuzzel yserver st dmenu \
-dejavu-fonts xkeyboard-config dhcpcd wpa_supplicant curvenet opendoas sudo mg \
+dejavu-fonts pebble-fonts xkeyboard-config dhcpcd wpa_supplicant curvenet opendoas sudo mg \
 grim slurp wlr-randr xdg-utils"
 
 NL="
