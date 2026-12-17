@@ -53,9 +53,9 @@ assert_not_contains() {
 
 for tool in curvestrap curve-chroot genfstab curve-boot mkinitramfs sv-enable sv-disable repoc-extra cfdisk; do
 	out=$("$REPO_DIR/$tool" --version)
-	assert_contains "$out" "$tool 0.6.4" "$tool --version"
+	assert_contains "$out" "$tool 0.6.5" "$tool --version"
 	out=$("$REPO_DIR/$tool" -V)
-	assert_contains "$out" "$tool 0.6.4" "$tool -V"
+	assert_contains "$out" "$tool 0.6.5" "$tool -V"
 	out=$("$REPO_DIR/$tool" --help)
 	assert_contains "$out" "usage: $tool" "$tool --help"
 	out=$("$REPO_DIR/$tool" -h)
@@ -364,6 +364,7 @@ assert_contains "$repoc_calls4" "bmake" "curvestrap base-devel includes bmake"
 assert_contains "$repoc_calls4" "curvewm" "curvestrap gui includes curvewm"
 assert_contains "$repoc_calls4" "curve-shell" "curvestrap gui includes curve-shell"
 assert_contains "$repoc_calls4" "curve-themes" "curvestrap gui includes curve-themes"
+assert_contains "$repoc_calls4" "frost-icon-theme" "curvestrap gui includes frost-icon-theme"
 assert_contains "$repoc_calls4" "pebble-fonts" "curvestrap gui includes pebble-fonts"
 assert_contains "$(cat "$ROOT4/etc/default/useradd")" "SHELL=/bin/oksh" "curvestrap defaults new desktop users to /bin/oksh"
 assert_contains "$repoc_calls4" "yserver" "curvestrap gui includes yserver"
