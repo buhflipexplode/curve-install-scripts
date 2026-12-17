@@ -1,6 +1,6 @@
 .\" SPDX-License-Identifier: 0BSD
 .\" Copyright (C) 2026 by buhflipexplode <buhflipexplode@proton.me>
-.Dd December 16, 2026
+.Dd December 17, 2026
 .Dt REPOC-EXTRA 8
 .Os
 .Sh NAME
@@ -29,15 +29,15 @@ ecosystem without requiring
 or Podman.
 Recipe indices and
 .Pa PKGBUILD
-files are fetched over HTTPS from
-.Cm buhflipexplode/extra
+files are fetched over HTTPS from GitLab
+.Pq Pa https://gitlab.com/curve-linux/extra
 and verified against SHA-256 checksums recorded in
 .Pa index.tsv .
 .Pp
 By default,
 .Nm Cm install
-uses the signed prebuilt binary repository
-.Cm buhflipexplode/extra-bin
+uses the signed prebuilt binary repository on Hugging Face
+.Pq Pa https://huggingface.co/datasets/buhflipexplode/extra-bin
 as a fast path.
 When a package's version and release in
 .Pa packages/x86_64/manifest.tsv
@@ -139,7 +139,7 @@ and
 .Pp
 The options are as follows:
 .Bl -tag -width Ds
-.It Fl B , Fl -build
+.It Fl B , Fl -build , Fl -from-source
 Compile requested packages and extra dependencies from source recipes instead
 of downloading prebuilt binaries from
 .Cm extra-bin .
@@ -183,7 +183,8 @@ phase when invoking
 .It Fl u Ar url , Fl -url Ar url
 Fetch source recipes from
 .Ar url
-instead of the default Hugging Face extra dataset.
+instead of the default GitLab extra recipe repository
+.Pq Pa https://gitlab.com/curve-linux/extra .
 Local directories and
 .Cm file://
 URLs are also accepted.

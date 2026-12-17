@@ -53,9 +53,9 @@ assert_not_contains() {
 
 for tool in curvestrap curve-chroot genfstab curve-boot mkinitramfs sv-enable sv-disable repoc-extra cfdisk; do
 	out=$("$REPO_DIR/$tool" --version)
-	assert_contains "$out" "$tool 0.5.1" "$tool --version"
+	assert_contains "$out" "$tool 0.6.0" "$tool --version"
 	out=$("$REPO_DIR/$tool" -V)
-	assert_contains "$out" "$tool 0.5.1" "$tool -V"
+	assert_contains "$out" "$tool 0.6.0" "$tool -V"
 	out=$("$REPO_DIR/$tool" --help)
 	assert_contains "$out" "usage: $tool" "$tool --help"
 	out=$("$REPO_DIR/$tool" -h)
@@ -1075,6 +1075,162 @@ if PATH="$RE_BIN:$PATH" "$REPO_DIR/repoc-extra" -C "$RE_CACHE" -c "$RE_CONF" -u 
 else
 	pass "repoc-extra rejects PKGBUILD with SHA-256 mismatch"
 fi
+
+# ---- 8c. repoc-extra 3-tier URL conventions (GitLab /-/raw/main + Hugging Face /resolve/main + flat fallback) ----
+
+re_help=$("$REPO_DIR/repoc-extra" --help)
+assert_contains "$re_help" "https://gitlab.com/curve-linux/extra" "repoc-extra --help shows GitLab default recipe URL"
+assert_contains "$re_help" "https://huggingface.co/datasets/buhflipexplode/extra-bin" "repoc-extra --help shows Hugging Face default binary URL"
+
+RE_GL_LOCAL="$TMP/re-gl-local"
+RE_HF_LOCAL="$TMP/re-hf-local"
+RE_FLAT_SRV="$TMP/re-flat-srv"
+mkdir -p "$RE_GL_LOCAL/-/raw/main/gmake" "$RE_GL_LOCAL/-/raw/main/git" \
+	"$RE_HF_LOCAL/resolve/main/packages/x86_64" \
+	"$RE_FLAT_SRV/gmake"
+
+cat > "$RE_GL_LOCAL/-/raw/main/gmake/PKGBUILD" <<'EOF'
+pkgname=gmake
+pkgver=4.4.1
+pkgrel=1
+pkgdesc='GNU Make'
+url='https://www.gnu.org/software/make/'
+arch='x86_64'
+license='GPL-3.0-or-later'
+depends='lovelibc'
+EOF
+
+cat > "$RE_GL_LOCAL/-/raw/main/git/PKGBUILD" <<'EOF'
+pkgname=git
+pkgver=2.50.1
+pkgrel=1
+pkgdesc='Fast distributed version control system'
+url='https://git-scm.com/'
+arch='x86_64'
+license='GPL-2.0-only'
+depends='lovelibc libcurl expat openssl pcre2 zlib'
+makedepends='perl gmake'
+EOF
+
+{
+	printf 'pkgbase\tpkgver\tpkgrel\tlicense\tpath\tpkgbuild_sha256\n'
+	printf 'git\t2.50.1\t1\tGPL-2.0-only\tgit/PKGBUILD\t%s\n' "$(re_sha "$RE_GL_LOCAL/-/raw/main/git/PKGBUILD")"
+	printf 'gmake\t4.4.1\t1\tGPL-3.0-or-later\tgmake/PKGBUILD\t%s\n' "$(re_sha "$RE_GL_LOCAL/-/raw/main/gmake/PKGBUILD")"
+} > "$RE_GL_LOCAL/-/raw/main/index.tsv"
+
+cp "$RE_GL_LOCAL/-/raw/main/gmake/PKGBUILD" "$RE_FLAT_SRV/gmake/PKGBUILD"
+cp "$RE_GL_LOCAL/-/raw/main/index.tsv" "$RE_FLAT_SRV/index.tsv"
+
+printf 'CLEAN_GIT_HF_PKG' > "$RE_HF_LOCAL/resolve/main/packages/x86_64/git-2.50.1-1-x86_64.pkg.tar.zst"
+printf 'VALID_SIG\n' > "$RE_HF_LOCAL/resolve/main/packages/x86_64/git-2.50.1-1-x86_64.pkg.tar.zst.sig"
+{
+	printf 'pkgname\tpkgver\tpkgrel\tfilename\tsha256\tdepends\tprovides\n'
+	printf 'git\t2.50.1\t1\tgit-2.50.1-1-x86_64.pkg.tar.zst\t%s\tlovelibc libcurl expat openssl pcre2 zlib\t\n' \
+		"$(re_sha "$RE_HF_LOCAL/resolve/main/packages/x86_64/git-2.50.1-1-x86_64.pkg.tar.zst")"
+} > "$RE_HF_LOCAL/resolve/main/packages/x86_64/manifest.tsv"
+
+# Local path & file:// support for GitLab /-/raw/main and HF /resolve/main layouts
+RE_LOC_CACHE="$TMP/re-loc-cache"
+PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \
+	"$REPO_DIR/repoc-extra" -C "$RE_LOC_CACHE" -c "$RE_CONF" -u "file://$RE_GL_LOCAL" --bin-url "$RE_HF_LOCAL" sync >/dev/null 2>&1
+[ -f "$RE_LOC_CACHE/index.tsv" ] && [ -f "$RE_LOC_CACHE/extra-bin-manifest.tsv" ] && \
+	pass "repoc-extra local file:// and /* paths resolve /-/raw/main and /resolve/main" || \
+	fail "repoc-extra local file:// and /* paths resolve /-/raw/main and /resolve/main"
+
+# Mock curl to prove exact HTTPS URL conventions for GitLab, Hugging Face, pre-qualified, and flat mirrors
+RE_CURL_LOG="$TMP/re-curl.log"
+export RE_CURL_LOG RE_GL_LOCAL RE_HF_LOCAL RE_FLAT_SRV
+cat > "$RE_BIN/curl" <<'EOF'
+#!/bin/sh
+dest=""
+url=""
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-o) dest=$2; shift 2 ;;
+	--retry|--connect-timeout) shift 2 ;;
+	-*) shift ;;
+	*) url=$1; shift ;;
+	esac
+done
+printf '%s\n' "$url" >> "$RE_CURL_LOG"
+case "$url" in
+https://gitlab.com/curve-linux/extra/-/raw/main/*)
+	rel=${url#https://gitlab.com/curve-linux/extra/-/raw/main/}
+	[ -f "$RE_GL_LOCAL/-/raw/main/$rel" ] || exit 22
+	cp "$RE_GL_LOCAL/-/raw/main/$rel" "$dest"
+	;;
+https://huggingface.co/datasets/buhflipexplode/extra-bin/resolve/main/*)
+	rel=${url#https://huggingface.co/datasets/buhflipexplode/extra-bin/resolve/main/}
+	[ -f "$RE_HF_LOCAL/resolve/main/$rel" ] || exit 22
+	cp "$RE_HF_LOCAL/resolve/main/$rel" "$dest"
+	;;
+https://mirror.example.invalid/curve-extra/-/raw/main/*)
+	exit 22
+	;;
+https://mirror.example.invalid/curve-extra/*)
+	rel=${url#https://mirror.example.invalid/curve-extra/}
+	[ -f "$RE_FLAT_SRV/$rel" ] || exit 22
+	cp "$RE_FLAT_SRV/$rel" "$dest"
+	;;
+*)
+	exit 22
+	;;
+esac
+EOF
+chmod 0755 "$RE_BIN/curl"
+
+# Default URLs (unset env overrides): GitLab recipes + Hugging Face binaries
+RE_HTTPS_CACHE="$TMP/re-https-cache"
+: > "$RE_CURL_LOG"
+: > "$RE_LOG"
+env -u REPOC_EXTRA_URL -u REPOC_EXTRA_BIN_URL PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \
+	"$REPO_DIR/repoc-extra" -C "$RE_HTTPS_CACHE" -c "$RE_CONF" sync >/dev/null 2>&1
+re_cl=$(cat "$RE_CURL_LOG")
+assert_contains "$re_cl" "https://gitlab.com/curve-linux/extra/-/raw/main/index.tsv" "repoc-extra default sync fetches GitLab /-/raw/main/index.tsv"
+assert_contains "$re_cl" "https://huggingface.co/datasets/buhflipexplode/extra-bin/resolve/main/packages/x86_64/manifest.tsv" "repoc-extra default sync fetches Hugging Face /resolve/main/packages/x86_64/manifest.tsv"
+
+# Signed binary install over HTTPS from Hugging Face
+: > "$RE_CURL_LOG"
+: > "$RE_LOG"
+env -u REPOC_EXTRA_URL -u REPOC_EXTRA_BIN_URL PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \
+	"$REPO_DIR/repoc-extra" -C "$RE_HTTPS_CACHE" -c "$RE_CONF" install --noconfirm git >/dev/null 2>&1
+re_cl_bin=$(cat "$RE_CURL_LOG")
+assert_contains "$re_cl_bin" "https://huggingface.co/datasets/buhflipexplode/extra-bin/resolve/main/packages/x86_64/git-2.50.1-1-x86_64.pkg.tar.zst" "repoc-extra HTTPS binary install fetches HF package via /resolve/main/"
+assert_contains "$re_cl_bin" "https://huggingface.co/datasets/buhflipexplode/extra-bin/resolve/main/packages/x86_64/git-2.50.1-1-x86_64.pkg.tar.zst.sig" "repoc-extra HTTPS binary install fetches HF .sig via /resolve/main/"
+assert_contains "$(cat "$RE_LOG")" "REPOC_U SIG=Required $RE_HTTPS_CACHE/binpkg/git-2.50.1-1-x86_64.pkg.tar.zst" "repoc-extra HTTPS binary install verifies signature"
+
+# Source build over HTTPS from GitLab using --from-source
+: > "$RE_CURL_LOG"
+: > "$RE_LOG"
+env -u REPOC_EXTRA_URL -u REPOC_EXTRA_BIN_URL PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \
+	"$REPO_DIR/repoc-extra" -C "$RE_HTTPS_CACHE" -c "$RE_CONF" install --from-source --noconfirm gmake >/dev/null 2>&1
+re_cl_src=$(cat "$RE_CURL_LOG")
+assert_contains "$re_cl_src" "https://gitlab.com/curve-linux/extra/-/raw/main/gmake/PKGBUILD" "repoc-extra HTTPS --from-source fetches GitLab PKGBUILD via /-/raw/main/"
+assert_contains "$(cat "$RE_LOG")" "BUILD gmake" "repoc-extra HTTPS --from-source compiles gmake"
+
+# Pre-qualified /-/raw/main and /resolve/main URLs must not double-append raw prefixes
+RE_PREQ_CACHE="$TMP/re-preq-cache"
+: > "$RE_CURL_LOG"
+PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \
+	"$REPO_DIR/repoc-extra" -C "$RE_PREQ_CACHE" -c "$RE_CONF" \
+	-u "https://gitlab.com/curve-linux/extra/-/raw/main" \
+	--bin-url "https://huggingface.co/datasets/buhflipexplode/extra-bin/resolve/main" sync >/dev/null 2>&1
+re_cl_preq=$(cat "$RE_CURL_LOG")
+assert_contains "$re_cl_preq" "https://gitlab.com/curve-linux/extra/-/raw/main/index.tsv" "repoc-extra pre-qualified GitLab raw URL works without duplication"
+assert_contains "$re_cl_preq" "https://huggingface.co/datasets/buhflipexplode/extra-bin/resolve/main/packages/x86_64/manifest.tsv" "repoc-extra pre-qualified HF resolve URL works without duplication"
+assert_not_contains "$re_cl_preq" "/-/raw/main/-/raw/main" "repoc-extra does not double-append /-/raw/main"
+assert_not_contains "$re_cl_preq" "/resolve/main/resolve/main" "repoc-extra does not double-append /resolve/main"
+
+# Flat HTTP mirror fallback when /-/raw/main/ returns 404
+RE_FLAT_CACHE="$TMP/re-flat-cache"
+: > "$RE_CURL_LOG"
+PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \
+	"$REPO_DIR/repoc-extra" -C "$RE_FLAT_CACHE" -c "$RE_CONF" \
+	-u "https://mirror.example.invalid/curve-extra" --no-bin sync >/dev/null 2>&1
+re_cl_flat=$(cat "$RE_CURL_LOG")
+assert_contains "$re_cl_flat" "https://mirror.example.invalid/curve-extra/-/raw/main/index.tsv" "repoc-extra tries GitLab raw path first for non-HF HTTPS mirror"
+assert_contains "$re_cl_flat" "https://mirror.example.invalid/curve-extra/index.tsv" "repoc-extra falls back to flat HTTP mirror path on 404"
+[ -f "$RE_FLAT_CACHE/index.tsv" ] && pass "repoc-extra flat HTTP mirror sync succeeded" || fail "repoc-extra flat HTTP mirror sync succeeded"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

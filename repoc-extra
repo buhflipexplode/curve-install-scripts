@@ -3,15 +3,16 @@
 # Copyright (C) 2026 by buhflipexplode <buhflipexplode@proton.me>
 #
 # repoc-extra: sync, search, inspect, build, and install Curve Linux extra
-# packages using signed prebuilt binaries from extra-bin with automatic
-# fallback to source recipes via HTTPS (without requiring git or Podman).
+# packages using signed prebuilt binaries from Hugging Face (extra-bin) with
+# automatic fallback to GitLab source recipes (gitlab.com/curve-linux/extra)
+# over HTTPS without requiring git or Podman.
 
 set -eu
 
 PROG="repoc-extra"
-VERSION="0.5.1"
+VERSION="0.6.0"
 
-DEFAULT_URL="https://huggingface.co/datasets/buhflipexplode/extra"
+DEFAULT_URL="https://gitlab.com/curve-linux/extra"
 DEFAULT_BIN_URL="https://huggingface.co/datasets/buhflipexplode/extra-bin"
 SYS_CACHE="/var/cache/repoc/extra"
 DEFAULT_CONF="/etc/repoc.conf"
@@ -68,11 +69,12 @@ usage() {
 	cat <<EOF
 usage: $PROG [-hVfyB] [-C <dir>] [-c <conf>] [-u <url>] [--bin-url <url>] [--build] [--no-bin] [--noconfirm] [--nocheck] <command> [<args>...]
 
-Manage Curve Linux extra packages using signed prebuilt binaries (extra-bin)
-with seamless fallback to source recipes without requiring git or Podman.
+Manage Curve Linux extra packages using signed prebuilt binaries from Hugging
+Face (extra-bin) with seamless fallback to GitLab source recipes
+(gitlab.com/curve-linux/extra) without requiring git or Podman.
 
 Commands:
-  sync                  Fetch extra recipe index and extra-bin manifest via HTTPS
+  sync                  Fetch GitLab extra recipe index and Hugging Face extra-bin manifest via HTTPS
   list                  List all available extra recipes
   search <pattern>...   Search extra recipes by name, version, or license
   info <pkg>...         Show recipe metadata, binary status, and dependencies
@@ -83,12 +85,13 @@ Meta-aliases:
   nvidia                Expands to: nvidia-open nvidia-modprobe nvidia-utils nvidia-settings
 
 Options:
-  -B, --build           Compile from source recipes instead of using extra-bin binaries
+  -B, --build, --from-source
+                        Compile from source recipes instead of using extra-bin binaries
   --no-bin              Disable prebuilt binary lookup from extra-bin
-  --bin-url <url>       Override extra-bin prebuilt binary repository URL
+  --bin-url <url>       Override extra-bin prebuilt binary URL (default: $DEFAULT_BIN_URL)
   -C, --cache <dir>     Override recipe and package cache directory
   -c, --config <file>   Override repoc configuration file (default: /etc/repoc.conf)
-  -u, --url <url>       Override extra source recipe repository URL
+  -u, --url <url>       Override extra source recipe URL (default: $DEFAULT_URL)
   -f, --force           Reinstall/rebuild even if the package is already up to date
   -y, --noconfirm       Pass --noconfirm to repoc during installation
   --nocheck             Skip PKGBUILD check() phase during repoc-build
@@ -187,7 +190,9 @@ fetch_from_base() {
 	case "$_fb_base" in
 	file://*)
 		_fb_lroot=${_fb_base#file://}
-		if [ -f "$_fb_lroot/resolve/main/$_fb_rel" ]; then
+		if [ -f "$_fb_lroot/-/raw/main/$_fb_rel" ]; then
+			cp "$_fb_lroot/-/raw/main/$_fb_rel" "$_fb_dest"
+		elif [ -f "$_fb_lroot/resolve/main/$_fb_rel" ]; then
 			cp "$_fb_lroot/resolve/main/$_fb_rel" "$_fb_dest"
 		elif [ -f "$_fb_lroot/$_fb_rel" ]; then
 			cp "$_fb_lroot/$_fb_rel" "$_fb_dest"
@@ -196,7 +201,9 @@ fetch_from_base() {
 		fi
 		;;
 	/*)
-		if [ -f "$_fb_base/resolve/main/$_fb_rel" ]; then
+		if [ -f "$_fb_base/-/raw/main/$_fb_rel" ]; then
+			cp "$_fb_base/-/raw/main/$_fb_rel" "$_fb_dest"
+		elif [ -f "$_fb_base/resolve/main/$_fb_rel" ]; then
 			cp "$_fb_base/resolve/main/$_fb_rel" "$_fb_dest"
 		elif [ -f "$_fb_base/$_fb_rel" ]; then
 			cp "$_fb_base/$_fb_rel" "$_fb_dest"
@@ -206,7 +213,20 @@ fetch_from_base() {
 		;;
 	*)
 		command -v curl >/dev/null 2>&1 || die "curl is required to fetch extra files"
-		curl -fsSL --retry 3 --connect-timeout 15 -o "$_fb_dest" "$_fb_base/resolve/main/$_fb_rel"
+		case "$_fb_base" in
+		*/-/raw/*|*/resolve/*)
+			curl -fsSL --retry 3 --connect-timeout 15 -o "$_fb_dest" "$_fb_base/$_fb_rel"
+			;;
+		*://huggingface.co/*)
+			curl -fsSL --retry 3 --connect-timeout 15 -o "$_fb_dest" "$_fb_base/resolve/main/$_fb_rel"
+			;;
+		*)
+			if ! curl -fsSL --retry 3 --connect-timeout 15 -o "$_fb_dest" "$_fb_base/-/raw/main/$_fb_rel"; then
+				rm -f "$_fb_dest"
+				curl -fsSL --retry 3 --connect-timeout 15 -o "$_fb_dest" "$_fb_base/$_fb_rel"
+			fi
+			;;
+		esac
 		;;
 	esac
 }
@@ -1372,7 +1392,7 @@ while [ $# -gt 0 ]; do
 		printf '%s %s\n' "$PROG" "$VERSION"
 		exit 0
 		;;
-	-B|--build)
+	-B|--build|--from-source)
 		BUILD_FROM_SOURCE=1
 		shift
 		;;
