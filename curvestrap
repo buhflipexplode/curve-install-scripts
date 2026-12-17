@@ -7,13 +7,13 @@
 set -eu
 
 PROG="curvestrap"
-VERSION="0.6.0"
+VERSION="0.6.1"
 
 DEFAULT_MIRROR='https://huggingface.co/datasets/buhflipexplode/curve-bin/resolve/main/packages/$arch'
 
 BASE_CORE_PKGS="filesystem lovelibc curio oksh oksh-completion credere credere-awk credere-diff \
 runit runit-curve skalibs mdevd plugd repoc ca-certificates libcurl openssl libretls openntpd \
-libarchive zlib zstd bzip2 xz lz4 expat ncurses libedit less mandoc iana-etc \
+opendoas libarchive zlib zstd bzip2 xz lz4 expat ncurses libedit less mandoc iana-etc \
 tzdata libcap libuuid ext4tools orsync"
 
 BASE_DEVEL_PKGS="llvm clang lld lldb compiler-rt libc++ libunwind cmake meson bmake \

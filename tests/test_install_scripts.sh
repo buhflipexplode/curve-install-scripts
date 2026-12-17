@@ -53,9 +53,9 @@ assert_not_contains() {
 
 for tool in curvestrap curve-chroot genfstab curve-boot mkinitramfs sv-enable sv-disable repoc-extra cfdisk; do
 	out=$("$REPO_DIR/$tool" --version)
-	assert_contains "$out" "$tool 0.6.0" "$tool --version"
+	assert_contains "$out" "$tool 0.6.1" "$tool --version"
 	out=$("$REPO_DIR/$tool" -V)
-	assert_contains "$out" "$tool 0.6.0" "$tool -V"
+	assert_contains "$out" "$tool 0.6.1" "$tool -V"
 	out=$("$REPO_DIR/$tool" --help)
 	assert_contains "$out" "usage: $tool" "$tool --help"
 	out=$("$REPO_DIR/$tool" -h)
@@ -296,6 +296,7 @@ assert_contains "$repoc_calls" "--root $ROOT1 -b $ROOT1/var/lib/repoc --cachedir
 assert_contains "$repoc_calls" "-Sy" "curvestrap refreshes sync DB"
 assert_contains "$repoc_calls" "--noconfirm -S filesystem lovelibc" "curvestrap expands base with filesystem first"
 assert_contains "$repoc_calls" "oksh oksh-completion" "curvestrap base includes oksh-completion"
+assert_contains "$repoc_calls" "opendoas" "curvestrap base includes opendoas"
 assert_contains "$repoc_calls" "kestrelfs curve-install-scripts linux" "curvestrap includes kestrelfs, curve-install-scripts, and extra pkgs"
 assert_contains "$key_calls" "--init -r $ROOT1" "curvestrap -K runs repoc-key --init"
 
