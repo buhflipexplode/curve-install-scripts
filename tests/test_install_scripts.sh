@@ -53,9 +53,9 @@ assert_not_contains() {
 
 for tool in curvestrap curve-chroot genfstab curve-boot mkinitramfs sv-enable sv-disable repoc-extra cfdisk; do
 	out=$("$REPO_DIR/$tool" --version)
-	assert_contains "$out" "$tool 0.6.2" "$tool --version"
+	assert_contains "$out" "$tool 0.6.3" "$tool --version"
 	out=$("$REPO_DIR/$tool" -V)
-	assert_contains "$out" "$tool 0.6.2" "$tool -V"
+	assert_contains "$out" "$tool 0.6.3" "$tool -V"
 	out=$("$REPO_DIR/$tool" --help)
 	assert_contains "$out" "usage: $tool" "$tool --help"
 	out=$("$REPO_DIR/$tool" -h)
@@ -362,6 +362,7 @@ assert_contains "$repoc_calls4" "lldb" "curvestrap base-devel includes lldb"
 assert_contains "$repoc_calls4" "cmake" "curvestrap base-devel includes cmake"
 assert_contains "$repoc_calls4" "bmake" "curvestrap base-devel includes bmake"
 assert_contains "$repoc_calls4" "curvewm" "curvestrap gui includes curvewm"
+assert_contains "$repoc_calls4" "curve-shell" "curvestrap gui includes curve-shell"
 assert_contains "$repoc_calls4" "pebble-fonts" "curvestrap gui includes pebble-fonts"
 assert_contains "$repoc_calls4" "yserver" "curvestrap gui includes yserver"
 assert_contains "$repoc_calls4" "seatd" "curvestrap gui includes seatd"

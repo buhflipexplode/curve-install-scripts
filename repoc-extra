@@ -10,7 +10,7 @@
 set -eu
 
 PROG="repoc-extra"
-VERSION="0.6.2"
+VERSION="0.6.3"
 
 DEFAULT_URL="https://gitlab.com/curve-linux/extra"
 DEFAULT_BIN_URL="https://huggingface.co/datasets/buhflipexplode/extra-bin"
