@@ -53,9 +53,9 @@ assert_not_contains() {
 
 for tool in curvestrap curve-chroot genfstab curve-boot mkinitramfs sv-enable sv-disable repoc-extra cfdisk; do
 	out=$("$REPO_DIR/$tool" --version)
-	assert_contains "$out" "$tool 0.6.5" "$tool --version"
+	assert_contains "$out" "$tool 0.6.6" "$tool --version"
 	out=$("$REPO_DIR/$tool" -V)
-	assert_contains "$out" "$tool 0.6.5" "$tool -V"
+	assert_contains "$out" "$tool 0.6.6" "$tool -V"
 	out=$("$REPO_DIR/$tool" --help)
 	assert_contains "$out" "usage: $tool" "$tool --help"
 	out=$("$REPO_DIR/$tool" -h)
@@ -297,6 +297,7 @@ assert_contains "$repoc_calls" "-Sy" "curvestrap refreshes sync DB"
 assert_contains "$repoc_calls" "--noconfirm -S filesystem lovelibc" "curvestrap expands base with filesystem first"
 assert_contains "$repoc_calls" "oksh oksh-completion" "curvestrap base includes oksh-completion"
 assert_contains "$repoc_calls" "opendoas" "curvestrap base includes opendoas"
+assert_contains "$repoc_calls" "less ee mandoc" "curvestrap base includes ee default text editor"
 assert_contains "$repoc_calls" "kestrelfs curve-install-scripts linux" "curvestrap includes kestrelfs, curve-install-scripts, and extra pkgs"
 assert_contains "$key_calls" "--init -r $ROOT1" "curvestrap -K runs repoc-key --init"
 
@@ -365,6 +366,7 @@ assert_contains "$repoc_calls4" "curvewm" "curvestrap gui includes curvewm"
 assert_contains "$repoc_calls4" "curve-shell" "curvestrap gui includes curve-shell"
 assert_contains "$repoc_calls4" "curve-themes" "curvestrap gui includes curve-themes"
 assert_contains "$repoc_calls4" "frost-icon-theme" "curvestrap gui includes frost-icon-theme"
+assert_contains "$repoc_calls4" "ee" "curvestrap gui includes ee"
 assert_contains "$repoc_calls4" "pebble-fonts" "curvestrap gui includes pebble-fonts"
 assert_contains "$(cat "$ROOT4/etc/default/useradd")" "SHELL=/bin/oksh" "curvestrap defaults new desktop users to /bin/oksh"
 assert_contains "$repoc_calls4" "yserver" "curvestrap gui includes yserver"
