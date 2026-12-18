@@ -53,9 +53,9 @@ assert_not_contains() {
 
 for tool in curvestrap curve-chroot genfstab curve-boot mkinitramfs sv-enable sv-disable repoc-extra cfdisk; do
 	out=$("$REPO_DIR/$tool" --version)
-	assert_contains "$out" "$tool 0.6.8" "$tool --version"
+	assert_contains "$out" "$tool 0.6.9" "$tool --version"
 	out=$("$REPO_DIR/$tool" -V)
-	assert_contains "$out" "$tool 0.6.8" "$tool -V"
+	assert_contains "$out" "$tool 0.6.9" "$tool -V"
 	out=$("$REPO_DIR/$tool" --help)
 	assert_contains "$out" "usage: $tool" "$tool --help"
 	out=$("$REPO_DIR/$tool" -h)
@@ -302,7 +302,7 @@ assert_contains "$repoc_calls" "kestrelfs curve-install-scripts linux" "curvestr
 assert_contains "$key_calls" "--init -r $ROOT1" "curvestrap -K runs repoc-key --init"
 
 target_conf=$(cat "$ROOT1/etc/repoc.conf")
-assert_contains "$target_conf" "https://huggingface.co/datasets/buhflipexplode/curve-bin/resolve/main/packages/\$arch" "curvestrap default writes clean standalone repoc.conf"
+assert_contains "$target_conf" "https://huggingface.co/datasets/curvelinux/curve-bin/resolve/main/packages/\$arch" "curvestrap default writes clean standalone repoc.conf"
 assert_not_contains "$target_conf" "file:///mnt/iso" "curvestrap default does not leak live-ISO file:// URL"
 
 # Verify target resolv.conf was NOT clobbered since filesystem created it
@@ -1184,8 +1184,8 @@ fi
 # ---- 8c. repoc-extra 3-tier URL conventions (GitLab /-/raw/main + Hugging Face /resolve/main + flat fallback) ----
 
 re_help=$("$REPO_DIR/repoc-extra" --help)
-assert_contains "$re_help" "https://gitlab.com/curve-linux/extra" "repoc-extra --help shows GitLab default recipe URL"
-assert_contains "$re_help" "https://huggingface.co/datasets/buhflipexplode/extra-bin" "repoc-extra --help shows Hugging Face default binary URL"
+assert_contains "$re_help" "https://gitlab.com/curvelinux/extra" "repoc-extra --help shows GitLab default recipe URL"
+assert_contains "$re_help" "https://huggingface.co/datasets/curvelinux/extra-bin" "repoc-extra --help shows Hugging Face default binary URL"
 
 RE_GL_LOCAL="$TMP/re-gl-local"
 RE_HF_LOCAL="$TMP/re-hf-local"
@@ -1259,13 +1259,13 @@ while [ $# -gt 0 ]; do
 done
 printf '%s\n' "$url" >> "$RE_CURL_LOG"
 case "$url" in
-https://gitlab.com/curve-linux/extra/-/raw/main/*)
-	rel=${url#https://gitlab.com/curve-linux/extra/-/raw/main/}
+https://gitlab.com/curvelinux/extra/-/raw/main/*)
+	rel=${url#https://gitlab.com/curvelinux/extra/-/raw/main/}
 	[ -f "$RE_GL_LOCAL/-/raw/main/$rel" ] || exit 22
 	cp "$RE_GL_LOCAL/-/raw/main/$rel" "$dest"
 	;;
-https://huggingface.co/datasets/buhflipexplode/extra-bin/resolve/main/*)
-	rel=${url#https://huggingface.co/datasets/buhflipexplode/extra-bin/resolve/main/}
+https://huggingface.co/datasets/curvelinux/extra-bin/resolve/main/*)
+	rel=${url#https://huggingface.co/datasets/curvelinux/extra-bin/resolve/main/}
 	[ -f "$RE_HF_LOCAL/resolve/main/$rel" ] || exit 22
 	cp "$RE_HF_LOCAL/resolve/main/$rel" "$dest"
 	;;
@@ -1291,8 +1291,8 @@ RE_HTTPS_CACHE="$TMP/re-https-cache"
 env -u REPOC_EXTRA_URL -u REPOC_EXTRA_BIN_URL PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \
 	"$REPO_DIR/repoc-extra" -C "$RE_HTTPS_CACHE" -c "$RE_CONF" sync >/dev/null 2>&1
 re_cl=$(cat "$RE_CURL_LOG")
-assert_contains "$re_cl" "https://gitlab.com/curve-linux/extra/-/raw/main/index.tsv" "repoc-extra default sync fetches GitLab /-/raw/main/index.tsv"
-assert_contains "$re_cl" "https://huggingface.co/datasets/buhflipexplode/extra-bin/resolve/main/packages/x86_64/manifest.tsv" "repoc-extra default sync fetches Hugging Face /resolve/main/packages/x86_64/manifest.tsv"
+assert_contains "$re_cl" "https://gitlab.com/curvelinux/extra/-/raw/main/index.tsv" "repoc-extra default sync fetches GitLab /-/raw/main/index.tsv"
+assert_contains "$re_cl" "https://huggingface.co/datasets/curvelinux/extra-bin/resolve/main/packages/x86_64/manifest.tsv" "repoc-extra default sync fetches Hugging Face /resolve/main/packages/x86_64/manifest.tsv"
 
 # Signed binary install over HTTPS from Hugging Face
 : > "$RE_CURL_LOG"
@@ -1300,8 +1300,8 @@ assert_contains "$re_cl" "https://huggingface.co/datasets/buhflipexplode/extra-b
 env -u REPOC_EXTRA_URL -u REPOC_EXTRA_BIN_URL PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \
 	"$REPO_DIR/repoc-extra" -C "$RE_HTTPS_CACHE" -c "$RE_CONF" install --noconfirm git >/dev/null 2>&1
 re_cl_bin=$(cat "$RE_CURL_LOG")
-assert_contains "$re_cl_bin" "https://huggingface.co/datasets/buhflipexplode/extra-bin/resolve/main/packages/x86_64/git-2.50.1-1-x86_64.pkg.tar.zst" "repoc-extra HTTPS binary install fetches HF package via /resolve/main/"
-assert_contains "$re_cl_bin" "https://huggingface.co/datasets/buhflipexplode/extra-bin/resolve/main/packages/x86_64/git-2.50.1-1-x86_64.pkg.tar.zst.sig" "repoc-extra HTTPS binary install fetches HF .sig via /resolve/main/"
+assert_contains "$re_cl_bin" "https://huggingface.co/datasets/curvelinux/extra-bin/resolve/main/packages/x86_64/git-2.50.1-1-x86_64.pkg.tar.zst" "repoc-extra HTTPS binary install fetches HF package via /resolve/main/"
+assert_contains "$re_cl_bin" "https://huggingface.co/datasets/curvelinux/extra-bin/resolve/main/packages/x86_64/git-2.50.1-1-x86_64.pkg.tar.zst.sig" "repoc-extra HTTPS binary install fetches HF .sig via /resolve/main/"
 assert_contains "$(cat "$RE_LOG")" "REPOC_U SIG=Required $RE_HTTPS_CACHE/binpkg/git-2.50.1-1-x86_64.pkg.tar.zst" "repoc-extra HTTPS binary install verifies signature"
 
 # Source build over HTTPS from GitLab using --from-source
@@ -1310,7 +1310,7 @@ assert_contains "$(cat "$RE_LOG")" "REPOC_U SIG=Required $RE_HTTPS_CACHE/binpkg/
 env -u REPOC_EXTRA_URL -u REPOC_EXTRA_BIN_URL PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \
 	"$REPO_DIR/repoc-extra" -C "$RE_HTTPS_CACHE" -c "$RE_CONF" install --from-source --noconfirm gmake >/dev/null 2>&1
 re_cl_src=$(cat "$RE_CURL_LOG")
-assert_contains "$re_cl_src" "https://gitlab.com/curve-linux/extra/-/raw/main/gmake/PKGBUILD" "repoc-extra HTTPS --from-source fetches GitLab PKGBUILD via /-/raw/main/"
+assert_contains "$re_cl_src" "https://gitlab.com/curvelinux/extra/-/raw/main/gmake/PKGBUILD" "repoc-extra HTTPS --from-source fetches GitLab PKGBUILD via /-/raw/main/"
 assert_contains "$(cat "$RE_LOG")" "BUILD gmake" "repoc-extra HTTPS --from-source compiles gmake"
 
 # Pre-qualified /-/raw/main and /resolve/main URLs must not double-append raw prefixes
@@ -1318,11 +1318,11 @@ RE_PREQ_CACHE="$TMP/re-preq-cache"
 : > "$RE_CURL_LOG"
 PATH="$RE_BIN:$PATH" REPOC_EXTRA_SUDO=none \
 	"$REPO_DIR/repoc-extra" -C "$RE_PREQ_CACHE" -c "$RE_CONF" \
-	-u "https://gitlab.com/curve-linux/extra/-/raw/main" \
-	--bin-url "https://huggingface.co/datasets/buhflipexplode/extra-bin/resolve/main" sync >/dev/null 2>&1
+	-u "https://gitlab.com/curvelinux/extra/-/raw/main" \
+	--bin-url "https://huggingface.co/datasets/curvelinux/extra-bin/resolve/main" sync >/dev/null 2>&1
 re_cl_preq=$(cat "$RE_CURL_LOG")
-assert_contains "$re_cl_preq" "https://gitlab.com/curve-linux/extra/-/raw/main/index.tsv" "repoc-extra pre-qualified GitLab raw URL works without duplication"
-assert_contains "$re_cl_preq" "https://huggingface.co/datasets/buhflipexplode/extra-bin/resolve/main/packages/x86_64/manifest.tsv" "repoc-extra pre-qualified HF resolve URL works without duplication"
+assert_contains "$re_cl_preq" "https://gitlab.com/curvelinux/extra/-/raw/main/index.tsv" "repoc-extra pre-qualified GitLab raw URL works without duplication"
+assert_contains "$re_cl_preq" "https://huggingface.co/datasets/curvelinux/extra-bin/resolve/main/packages/x86_64/manifest.tsv" "repoc-extra pre-qualified HF resolve URL works without duplication"
 assert_not_contains "$re_cl_preq" "/-/raw/main/-/raw/main" "repoc-extra does not double-append /-/raw/main"
 assert_not_contains "$re_cl_preq" "/resolve/main/resolve/main" "repoc-extra does not double-append /resolve/main"
 

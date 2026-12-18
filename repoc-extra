@@ -4,16 +4,16 @@
 #
 # repoc-extra: sync, search, inspect, build, and install Curve Linux extra
 # packages using signed prebuilt binaries from Hugging Face (extra-bin) with
-# automatic fallback to GitLab source recipes (gitlab.com/curve-linux/extra)
+# automatic fallback to GitLab source recipes (gitlab.com/curvelinux/extra)
 # over HTTPS without requiring git or Podman.
 
 set -eu
 
 PROG="repoc-extra"
-VERSION="0.6.8"
+VERSION="0.6.9"
 
-DEFAULT_URL="https://gitlab.com/curve-linux/extra"
-DEFAULT_BIN_URL="https://huggingface.co/datasets/buhflipexplode/extra-bin"
+DEFAULT_URL="https://gitlab.com/curvelinux/extra"
+DEFAULT_BIN_URL="https://huggingface.co/datasets/curvelinux/extra-bin"
 SYS_CACHE="/var/cache/repoc/extra"
 DEFAULT_CONF="/etc/repoc.conf"
 
@@ -71,7 +71,7 @@ usage: $PROG [-hVfyB] [-C <dir>] [-c <conf>] [-u <url>] [--bin-url <url>] [--bui
 
 Manage Curve Linux extra packages using signed prebuilt binaries from Hugging
 Face (extra-bin) with seamless fallback to GitLab source recipes
-(gitlab.com/curve-linux/extra) without requiring git or Podman.
+(gitlab.com/curvelinux/extra) without requiring git or Podman.
 
 Commands:
   sync                  Fetch GitLab extra recipe index and Hugging Face extra-bin manifest via HTTPS

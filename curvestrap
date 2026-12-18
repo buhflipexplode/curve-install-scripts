@@ -7,9 +7,9 @@
 set -eu
 
 PROG="curvestrap"
-VERSION="0.6.8"
+VERSION="0.6.9"
 
-DEFAULT_MIRROR='https://huggingface.co/datasets/buhflipexplode/curve-bin/resolve/main/packages/$arch'
+DEFAULT_MIRROR='https://huggingface.co/datasets/curvelinux/curve-bin/resolve/main/packages/$arch'
 
 BASE_CORE_PKGS="filesystem lovelibc curio oksh oksh-completion credere credere-awk credere-diff \
 runit runit-curve skalibs mdevd plugd repoc ca-certificates libcurl openssl libretls openntpd \

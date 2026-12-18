@@ -30,14 +30,14 @@ or Podman.
 Recipe indices and
 .Pa PKGBUILD
 files are fetched over HTTPS from GitLab
-.Pq Pa https://gitlab.com/curve-linux/extra
+.Pq Pa https://gitlab.com/curvelinux/extra
 and verified against SHA-256 checksums recorded in
 .Pa index.tsv .
 .Pp
 By default,
 .Nm Cm install
 uses the signed prebuilt binary repository on Hugging Face
-.Pq Pa https://huggingface.co/datasets/buhflipexplode/extra-bin
+.Pq Pa https://huggingface.co/datasets/curvelinux/extra-bin
 as a fast path.
 When a package's version and release in
 .Pa packages/x86_64/manifest.tsv
@@ -184,7 +184,7 @@ phase when invoking
 Fetch source recipes from
 .Ar url
 instead of the default GitLab extra recipe repository
-.Pq Pa https://gitlab.com/curve-linux/extra .
+.Pq Pa https://gitlab.com/curvelinux/extra .
 Local directories and
 .Cm file://
 URLs are also accepted.
