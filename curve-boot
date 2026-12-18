@@ -7,7 +7,7 @@
 set -eu
 
 PROG="curve-boot"
-VERSION="0.6.6"
+VERSION="0.6.7"
 
 _selfdir=$(cd -- "$(dirname -- "$0")" && pwd -P)
 HELPER="${CURVE_BOOT_HELPER:-/usr/lib/curve-install-scripts/curve-boot-helper}"
@@ -310,21 +310,118 @@ write_limine_efi_conf() {
 	_kbase=$3
 	_iname=$4
 	_cmdline=$5
-	cat > "$_confpath" <<EOF
-timeout: 3
+	_ucodes=${6:-}
+	{
+		printf 'timeout: 3\n\n'
+		printf '/Curve Linux (%s)\n' "$_kbase"
+		printf '    protocol: linux\n'
+		printf '    path: boot():/EFI/%s/%s\n' "$_bootid" "$_kbase"
+		set -f
+		# shellcheck disable=SC2086
+		for _uc in $_ucodes; do
+			printf '    module_path: boot():/EFI/%s/%s\n' "$_bootid" "$_uc"
+		done
+		set +f
+		printf '    module_path: boot():/EFI/%s/%s\n' "$_bootid" "$_iname"
+		printf '    cmdline: %s\n\n' "$_cmdline"
+		printf '/Curve Linux (%s, Pixman Software Fallback)\n' "$_kbase"
+		printf '    protocol: linux\n'
+		printf '    path: boot():/EFI/%s/%s\n' "$_bootid" "$_kbase"
+		set -f
+		# shellcheck disable=SC2086
+		for _uc in $_ucodes; do
+			printf '    module_path: boot():/EFI/%s/%s\n' "$_bootid" "$_uc"
+		done
+		set +f
+		printf '    module_path: boot():/EFI/%s/%s\n' "$_bootid" "$_iname"
+		printf '    cmdline: %s curve.renderer=pixman\n' "$_cmdline"
+	} > "$_confpath"
+}
 
-/Curve Linux (${_kbase})
-    protocol: linux
-    path: boot():/EFI/${_bootid}/${_kbase}
-    module_path: boot():/EFI/${_bootid}/${_iname}
-    cmdline: ${_cmdline}
+detect_ucode_images() {
+	_pfx=$1
+	_ulist=""
+	for _uc in amd-ucode.img intel-ucode.img; do
+		if [ -s "${_pfx}/boot/${_uc}" ]; then
+			_ulist="${_ulist}${_ulist:+ }${_uc}"
+		fi
+	done
+	printf '%s' "$_ulist"
+}
 
-/Curve Linux (${_kbase}, Pixman Software Fallback)
-    protocol: linux
-    path: boot():/EFI/${_bootid}/${_kbase}
-    module_path: boot():/EFI/${_bootid}/${_iname}
-    cmdline: ${_cmdline} curve.renderer=pixman
-EOF
+sync_efi_ucode_images() {
+	_pfx=$1
+	_efisub=$2
+	for _uc in amd-ucode.img intel-ucode.img; do
+		if [ -s "${_pfx}/boot/${_uc}" ]; then
+			cp -f "${_pfx}/boot/${_uc}" "${_efisub}/${_uc}"
+		else
+			rm -f "${_efisub}/${_uc}"
+		fi
+	done
+}
+
+is_nvidia_installed() {
+	_pfx=$1
+	[ -f "${_pfx}/etc/modprobe.d/nvidia.conf" ] && return 0
+	for _nd in "${_pfx}/var/lib/repoc/local"/nvidia-open-[0-9]*; do
+		[ -d "$_nd" ] && return 0
+	done
+	for _nm in \
+		"${_pfx}/usr/lib/modules"/*/extramodules/nvidia*.ko* \
+		"${_pfx}/usr/lib/modules"/*/kernel/drivers/video/nvidia*.ko* \
+		"${_pfx}/lib/modules"/*/extramodules/nvidia*.ko* \
+		"${_pfx}/lib/modules"/*/kernel/drivers/video/nvidia*.ko*; do
+		[ -f "$_nm" ] && return 0
+	done
+	return 1
+}
+
+cmdline_has_modeset1() {
+	set -f
+	# shellcheck disable=SC2086
+	for _t in $1; do
+		if [ "$_t" = "nvidia_drm.modeset=1" ]; then
+			set +f
+			return 0
+		fi
+	done
+	set +f
+	return 1
+}
+
+ensure_nvidia_cmdline_args() {
+	_pfx=$1
+	_args=$2
+	_prev_args=${3:-}
+	if ! is_nvidia_installed "$_pfx"; then
+		printf '%s' "$_args"
+		return 0
+	fi
+	_has_ms_any=0
+	_has_ms1=0
+	_has_fb=0
+	_has_pres=0
+	set -f
+	# shellcheck disable=SC2086
+	for _tok in $_args; do
+		case "$_tok" in
+		nvidia_drm.modeset=1) _has_ms_any=1; _has_ms1=1 ;;
+		nvidia_drm.modeset=*) _has_ms_any=1 ;;
+		nvidia_drm.fbdev=*) _has_fb=1 ;;
+		nvidia.NVreg_PreserveVideoMemoryAllocations=*) _has_pres=1 ;;
+		esac
+	done
+	set +f
+	if [ "$_has_ms_any" -eq 0 ] && [ -n "$_prev_args" ] && cmdline_has_modeset1 "$_prev_args"; then
+		_args="${_args}${_args:+ }nvidia_drm.modeset=1"
+		_has_ms1=1
+	fi
+	if [ "$_has_ms1" -eq 1 ]; then
+		[ "$_has_fb" -eq 0 ] && _args="${_args}${_args:+ }nvidia_drm.fbdev=1"
+		[ "$_has_pres" -eq 0 ] && _args="${_args}${_args:+ }nvidia.NVreg_PreserveVideoMemoryAllocations=1"
+	fi
+	printf '%s' "$_args"
 }
 
 build_initramfs() {
@@ -471,6 +568,8 @@ if [ "$SUBCMD" = "status" ]; then
 		[ -f "$_i" ] && _ilist="${_ilist}${_ilist:+ }${_i##*/}"
 	done
 	printf 'Initramfs      : %s\n' "${_ilist:-none}"
+	_ulist=$(detect_ucode_images "$ROOT_PFX")
+	printf 'Microcode      : %s\n' "${_ulist:-none}"
 
 	_esp_state="not mounted"
 	if is_exact_mountpoint "$OPT_EFI_DIR" || [ -d "${OPT_EFI_DIR%/}/EFI" ]; then
@@ -521,13 +620,18 @@ if [ "$SUBCMD" = "update" ]; then
 	detect_root_spec_and_fs "$ROOT_ABS" "$ROOT_PFX"
 	[ -n "$ROOT_SPEC" ] || die "could not detect root UUID or device for $ROOT_ABS (pass --root-uuid=...)"
 
+	PREV_LCONF_ARGS=""
+	if [ -r "$EFI_SUB/limine.conf" ]; then
+		PREV_LCONF_ARGS=$(extract_existing_extra_cmdline "$EFI_SUB/limine.conf")
+	fi
+
 	EXTRA_ARGS=""
 	if [ "$OPT_EXTRA_CMDLINE_SET" -eq 1 ]; then
-		EXTRA_ARGS=$OPT_EXTRA_CMDLINE
+		EXTRA_ARGS=$(ensure_nvidia_cmdline_args "$ROOT_PFX" "$OPT_EXTRA_CMDLINE" "")
 	elif [ -n "$CFG_CMDLINE_EXTRA" ]; then
-		EXTRA_ARGS=$CFG_CMDLINE_EXTRA
-	elif [ -r "$EFI_SUB/limine.conf" ]; then
-		EXTRA_ARGS=$(extract_existing_extra_cmdline "$EFI_SUB/limine.conf")
+		EXTRA_ARGS=$(ensure_nvidia_cmdline_args "$ROOT_PFX" "$CFG_CMDLINE_EXTRA" "$PREV_LCONF_ARGS")
+	else
+		EXTRA_ARGS=$(ensure_nvidia_cmdline_args "$ROOT_PFX" "$PREV_LCONF_ARGS" "")
 	fi
 
 	CMDLINE="root=${ROOT_SPEC} rootfstype=${ROOT_FS} rw"
@@ -545,8 +649,10 @@ if [ "$SUBCMD" = "update" ]; then
 	fi
 	cp -f "$KERNEL_PATH" "$EFI_SUB/$KERNEL_BASE"
 	cp -f "$INITRD_BOOT" "$EFI_SUB/$INITRD_NAME"
+	UCODE_IMGS=$(detect_ucode_images "$ROOT_PFX")
+	sync_efi_ucode_images "$ROOT_PFX" "$EFI_SUB"
 
-	write_limine_efi_conf "$EFI_SUB/limine.conf" "$EFF_ID" "$KERNEL_BASE" "$INITRD_NAME" "$CMDLINE"
+	write_limine_efi_conf "$EFI_SUB/limine.conf" "$EFF_ID" "$KERNEL_BASE" "$INITRD_NAME" "$CMDLINE" "$UCODE_IMGS"
 	note "updated UEFI Limine files and limine.conf in $EFI_SUB (NVRAM and other bootloaders untouched)"
 	exit 0
 fi
@@ -566,9 +672,9 @@ detect_root_spec_and_fs "$ROOT_ABS" "$ROOT_PFX"
 load_boot_defaults "$ROOT_PFX"
 EXTRA_ARGS=""
 if [ "$OPT_EXTRA_CMDLINE_SET" -eq 1 ]; then
-	EXTRA_ARGS=$OPT_EXTRA_CMDLINE
+	EXTRA_ARGS=$(ensure_nvidia_cmdline_args "$ROOT_PFX" "$OPT_EXTRA_CMDLINE" "")
 elif [ -n "$CFG_CMDLINE_EXTRA" ]; then
-	EXTRA_ARGS=$CFG_CMDLINE_EXTRA
+	EXTRA_ARGS=$(ensure_nvidia_cmdline_args "$ROOT_PFX" "$CFG_CMDLINE_EXTRA" "")
 fi
 
 CMDLINE="root=${ROOT_SPEC} rootfstype=${ROOT_FS} rw"
@@ -579,6 +685,7 @@ build_initramfs "$ROOT_PFX" "$INITRD_BOOT" "$KVER_TAG"
 
 LIMINE_SHARE="${ROOT_PFX}/usr/share/limine"
 [ -d "$LIMINE_SHARE" ] || LIMINE_SHARE="/usr/share/limine"
+UCODE_IMGS=$(detect_ucode_images "$ROOT_PFX")
 
 if [ "$OPT_MODE" = "efi" ]; then
 	[ -d "$OPT_EFI_DIR" ] || die "EFI directory does not exist: $OPT_EFI_DIR"
@@ -589,8 +696,9 @@ if [ "$OPT_MODE" = "efi" ]; then
 	cp -f "$LIMINE_SHARE/BOOTX64.EFI" "$EFI_SUB/BOOTX64.EFI"
 	cp -f "$KERNEL_PATH" "$EFI_SUB/$KERNEL_BASE"
 	cp -f "$INITRD_BOOT" "$EFI_SUB/$INITRD_NAME"
+	sync_efi_ucode_images "$ROOT_PFX" "$EFI_SUB"
 
-	write_limine_efi_conf "$EFI_SUB/limine.conf" "$OPT_BOOT_ID" "$KERNEL_BASE" "$INITRD_NAME" "$CMDLINE"
+	write_limine_efi_conf "$EFI_SUB/limine.conf" "$OPT_BOOT_ID" "$KERNEL_BASE" "$INITRD_NAME" "$CMDLINE" "$UCODE_IMGS"
 	note "installed UEFI Limine files to $EFI_SUB"
 
 	if [ "$OPT_NO_NVRAM" -eq 0 ]; then
@@ -604,15 +712,22 @@ else
 	BDIR="${OPT_BOOT_DIR%/}/limine"
 	mkdir -p "$BDIR"
 	cp -f "$LIMINE_SHARE/limine-bios.sys" "$BDIR/limine-bios.sys"
-	cat > "$BDIR/limine.conf" <<EOF
-timeout: 3
-
-/Curve Linux (${KERNEL_BASE})
-    protocol: linux
-    path: boot():/boot/${KERNEL_BASE}
-    module_path: boot():/boot/${INITRD_NAME}
-    cmdline: ${CMDLINE}
-EOF
+	for _uc in $UCODE_IMGS; do
+		if [ "${ROOT_PFX}/boot/${_uc}" != "${OPT_BOOT_DIR%/}/${_uc}" ]; then
+			cp -f "${ROOT_PFX}/boot/${_uc}" "${OPT_BOOT_DIR%/}/${_uc}"
+		fi
+	done
+	{
+		printf 'timeout: 3\n\n'
+		printf '/Curve Linux (%s)\n' "$KERNEL_BASE"
+		printf '    protocol: linux\n'
+		printf '    path: boot():/boot/%s\n' "$KERNEL_BASE"
+		for _uc in $UCODE_IMGS; do
+			printf '    module_path: boot():/boot/%s\n' "$_uc"
+		done
+		printf '    module_path: boot():/boot/%s\n' "$INITRD_NAME"
+		printf '    cmdline: %s\n' "$CMDLINE"
+	} > "$BDIR/limine.conf"
 	limine bios-install "$OPT_BIOS_DISK"
 	note "installed BIOS Limine to $BDIR and $OPT_BIOS_DISK"
 fi

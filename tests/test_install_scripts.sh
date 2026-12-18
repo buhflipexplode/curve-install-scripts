@@ -53,9 +53,9 @@ assert_not_contains() {
 
 for tool in curvestrap curve-chroot genfstab curve-boot mkinitramfs sv-enable sv-disable repoc-extra cfdisk; do
 	out=$("$REPO_DIR/$tool" --version)
-	assert_contains "$out" "$tool 0.6.6" "$tool --version"
+	assert_contains "$out" "$tool 0.6.7" "$tool --version"
 	out=$("$REPO_DIR/$tool" -V)
-	assert_contains "$out" "$tool 0.6.6" "$tool -V"
+	assert_contains "$out" "$tool 0.6.7" "$tool -V"
 	out=$("$REPO_DIR/$tool" --help)
 	assert_contains "$out" "usage: $tool" "$tool --help"
 	out=$("$REPO_DIR/$tool" -h)
@@ -585,6 +585,98 @@ mk_status=$(CURVE_BOOT_MOUNTINFO="$TMP/empty-mi" "$REPO_DIR/curve-boot" status -
 assert_contains "$mk_status" "UUID=99999999-8888-7777-6666-555555555555" "curve-boot status reports root UUID"
 assert_contains "$mk_status" "Bootloader ID  : curve" "curve-boot status reports auto-detected bootloader ID"
 assert_contains "$mk_status" "nvidia_drm.modeset=1 nvidia_drm.fbdev=1" "curve-boot status reports CMDLINE_EXTRA"
+assert_contains "$mk_lconf" "nvidia_drm.modeset=1 nvidia_drm.fbdev=1 nvidia.NVreg_PreserveVideoMemoryAllocations=1" "curve-boot update appends NVreg_PreserveVideoMemoryAllocations=1 when NVIDIA modeset=1 is active"
+
+# ---- 7c. curve-boot early microcode (amd-ucode.img / intel-ucode.img) & NVIDIA cmdline preservation tests ----
+
+printf 'FAKE_AMD_UCODE_CPIO' > "$MK_ROOT/boot/amd-ucode.img"
+CURVE_BOOT_HELPER="$REPO_DIR/curve-boot-helper" \
+CURVE_BOOT_MOUNTINFO="$TMP/empty-mi" \
+	"$REPO_DIR/curve-boot" update --root "$MK_ROOT" >/dev/null 2>&1
+
+[ -s "$MK_EFI/EFI/curve/amd-ucode.img" ] && pass "curve-boot update copies amd-ucode.img to EFI/curve" || fail "curve-boot update copies amd-ucode.img to EFI/curve"
+[ ! -e "$MK_EFI/EFI/curve/intel-ucode.img" ] && pass "curve-boot update omits absent intel-ucode.img" || fail "curve-boot update omits absent intel-ucode.img"
+mk_uc_lconf=$(cat "$MK_EFI/EFI/curve/limine.conf")
+assert_contains "$mk_uc_lconf" "module_path: boot():/EFI/curve/amd-ucode.img" "limine.conf emits amd-ucode.img module_path"
+
+# Verify amd-ucode.img module_path strictly precedes initramfs module_path in BOTH boot entries
+_uc_order_ok=$(awk '
+	/^[[:space:]]*module_path:[[:space:]]*boot\(\):\/EFI\/curve\/amd-ucode\.img$/ { uc++; last="uc" }
+	/^[[:space:]]*module_path:[[:space:]]*boot\(\):\/EFI\/curve\/initramfs-6\.16\.1-curve\.img$/ {
+		if (last == "uc") ok++
+		initrd++
+		last="initrd"
+	}
+	END { print (uc == 2 && initrd == 2 && ok == 2) ? "yes" : "no" }
+' "$MK_EFI/EFI/curve/limine.conf")
+[ "$_uc_order_ok" = "yes" ] && pass "amd-ucode.img module_path precedes initramfs in both UEFI entries" || fail "amd-ucode.img module_path precedes initramfs in both UEFI entries"
+
+# Test both amd-ucode.img and intel-ucode.img + empty CMDLINE_EXTRA preserving NVIDIA cmdline from existing limine.conf
+printf 'FAKE_INTEL_UCODE_CPIO' > "$MK_ROOT/boot/intel-ucode.img"
+cat > "$MK_ROOT/etc/default/curve-boot" <<EOF
+EFI_DIR="$MK_EFI"
+BOOTLOADER_ID="curve"
+CMDLINE_EXTRA=""
+EOF
+cat > "$MK_EFI/EFI/curve/limine.conf" <<'EOF'
+timeout: 3
+
+/Curve Linux (vmlinuz-6.16.1-curve)
+    protocol: linux
+    path: boot():/EFI/curve/vmlinuz-6.16.1-curve
+    module_path: boot():/EFI/curve/initramfs-6.16.1-curve.img
+    cmdline: root=UUID=99999999-8888-7777-6666-555555555555 rootfstype=kestrel rw console=tty0 nvidia_drm.modeset=1
+EOF
+
+CURVE_BOOT_HELPER="$REPO_DIR/curve-boot-helper" \
+CURVE_BOOT_MOUNTINFO="$TMP/empty-mi" \
+	"$REPO_DIR/curve-boot" update --root "$MK_ROOT" >/dev/null 2>&1
+
+[ -s "$MK_EFI/EFI/curve/amd-ucode.img" ] && [ -s "$MK_EFI/EFI/curve/intel-ucode.img" ] && \
+	pass "curve-boot update copies both amd-ucode.img and intel-ucode.img" || \
+	fail "curve-boot update copies both amd-ucode.img and intel-ucode.img"
+
+mk_both_lconf=$(cat "$MK_EFI/EFI/curve/limine.conf")
+assert_contains "$mk_both_lconf" "console=tty0 nvidia_drm.modeset=1 nvidia_drm.fbdev=1 nvidia.NVreg_PreserveVideoMemoryAllocations=1" "curve-boot preserves existing limine.conf nvidia_drm.modeset=1 and completes fbdev=1 + NVreg_PreserveVideoMemoryAllocations=1"
+
+_both_order_ok=$(awk '
+	/amd-ucode\.img$/ { step = 1 }
+	/intel-ucode\.img$/ { if (step == 1) step = 2 }
+	/initramfs-6\.16\.1-curve\.img$/ { if (step == 2) ok++; step = 0 }
+	END { print (ok == 2) ? "yes" : "no" }
+' "$MK_EFI/EFI/curve/limine.conf")
+[ "$_both_order_ok" = "yes" ] && pass "amd-ucode.img and intel-ucode.img precede initramfs in both UEFI entries" || fail "amd-ucode.img and intel-ucode.img precede initramfs in both UEFI entries"
+
+mk_uc_status=$(CURVE_BOOT_MOUNTINFO="$TMP/empty-mi" "$REPO_DIR/curve-boot" status --root "$MK_ROOT")
+assert_contains "$mk_uc_status" "Microcode      : amd-ucode.img intel-ucode.img" "curve-boot status reports installed microcode images"
+
+# Verify removing amd-ucode.img leaves only intel-ucode.img and removes stale EFI/curve/amd-ucode.img, and cmdline stays idempotent
+rm -f "$MK_ROOT/boot/amd-ucode.img"
+CURVE_BOOT_HELPER="$REPO_DIR/curve-boot-helper" \
+CURVE_BOOT_MOUNTINFO="$TMP/empty-mi" \
+	"$REPO_DIR/curve-boot" update --root "$MK_ROOT" >/dev/null 2>&1
+[ ! -e "$MK_EFI/EFI/curve/amd-ucode.img" ] && [ -s "$MK_EFI/EFI/curve/intel-ucode.img" ] && \
+	pass "curve-boot update cleans up removed amd-ucode.img and keeps intel-ucode.img" || \
+	fail "curve-boot update cleans up removed amd-ucode.img and keeps intel-ucode.img"
+mk_intel_lconf=$(cat "$MK_EFI/EFI/curve/limine.conf")
+assert_not_contains "$mk_intel_lconf" "amd-ucode.img" "limine.conf drops removed amd-ucode.img"
+assert_contains "$mk_intel_lconf" "module_path: boot():/EFI/curve/intel-ucode.img" "limine.conf keeps intel-ucode.img"
+_nv_dup_cnt=$(awk '/^[[:space:]]*cmdline:/ { n=split($0,a," "); c=0; for(i=1;i<=n;i++) if(a[i] ~ /NVreg_PreserveVideoMemoryAllocations/) c++; print c; exit }' "$MK_EFI/EFI/curve/limine.conf")
+[ "$_nv_dup_cnt" = "1" ] && pass "NVIDIA NVreg_PreserveVideoMemoryAllocations=1 is idempotent across updates" || fail "NVIDIA NVreg_PreserveVideoMemoryAllocations=1 is idempotent across updates"
+
+# Also verify curve-boot install --efi-directory copies microcode and orders module_path before initramfs
+MK_INST_EFI="$TMP/mkinstefi"
+mkdir -p "$MK_INST_EFI"
+printf 'FAKE_AMD_UCODE_CPIO' > "$MK_ROOT/boot/amd-ucode.img"
+rm -f "$MK_ROOT/boot/intel-ucode.img"
+CURVE_BOOT_HELPER="$REPO_DIR/curve-boot-helper" \
+CURVE_BOOT_MOUNTINFO="$TMP/empty-mi" \
+	"$REPO_DIR/curve-boot" install --root "$MK_ROOT" --efi-directory "$MK_INST_EFI" \
+	--bootloader-id curve --no-nvram --root-uuid 99999999-8888-7777-6666-555555555555 \
+	--root-fstype kestrel --extra-cmdline "nvidia_drm.modeset=1" >/dev/null 2>&1
+[ -s "$MK_INST_EFI/EFI/curve/amd-ucode.img" ] && pass "curve-boot install copies amd-ucode.img to ESP" || fail "curve-boot install copies amd-ucode.img to ESP"
+mk_inst_lconf=$(cat "$MK_INST_EFI/EFI/curve/limine.conf")
+assert_contains "$mk_inst_lconf" "nvidia_drm.modeset=1 nvidia_drm.fbdev=1 nvidia.NVreg_PreserveVideoMemoryAllocations=1" "curve-boot install completes NVIDIA cmdline args"
 
 # ---- 8. repoc-extra tests ----
 

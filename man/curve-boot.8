@@ -1,6 +1,6 @@
 .\" SPDX-License-Identifier: 0BSD
 .\" Copyright (C) 2026 by buhflipexplode <buhflipexplode@proton.me>
-.Dd December 16, 2026
+.Dd December 18, 2026
 .Dt CURVE-BOOT 8
 .Os
 .Sh NAME
@@ -57,11 +57,15 @@ is given) register a UEFI NVRAM boot entry.
 .It Cm update
 Regenerate the initramfs for the installed kernel, copy
 .Pa BOOTX64.EFI ,
-kernel, and initramfs into
+kernel, any installed CPU microcode images
+.Pq Pa /boot/amd-ucode.img No and/or Pa /boot/intel-ucode.img ,
+and initramfs into
 .Pa <EFI_DIR>/EFI/<BOOTLOADER_ID>/ ,
 and regenerate
 .Pa limine.conf
-incorporating
+emitting microcode
+.Cm module_path
+entries prior to the initramfs and incorporating
 .Ev CMDLINE_EXTRA
 from
 .Pa /etc/default/curve-boot .
