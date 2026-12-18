@@ -7,7 +7,7 @@
 set -eu
 
 PROG="curve-boot"
-VERSION="0.6.7"
+VERSION="0.6.8"
 
 _selfdir=$(cd -- "$(dirname -- "$0")" && pwd -P)
 HELPER="${CURVE_BOOT_HELPER:-/usr/lib/curve-install-scripts/curve-boot-helper}"
@@ -402,24 +402,48 @@ ensure_nvidia_cmdline_args() {
 	_has_ms1=0
 	_has_fb=0
 	_has_pres=0
+	_clean_args=""
 	set -f
 	# shellcheck disable=SC2086
 	for _tok in $_args; do
 		case "$_tok" in
-		nvidia_drm.modeset=1) _has_ms_any=1; _has_ms1=1 ;;
-		nvidia_drm.modeset=*) _has_ms_any=1 ;;
-		nvidia_drm.fbdev=*) _has_fb=1 ;;
-		nvidia.NVreg_PreserveVideoMemoryAllocations=*) _has_pres=1 ;;
+		nvidia_drm.modeset=1)
+			_has_ms_any=1
+			_has_ms1=1
+			_clean_args="${_clean_args}${_clean_args:+ }${_tok}"
+			;;
+		nvidia_drm.modeset=*)
+			_has_ms_any=1
+			_clean_args="${_clean_args}${_clean_args:+ }${_tok}"
+			;;
+		nvidia_drm.fbdev=*)
+			_has_fb=1
+			_clean_args="${_clean_args}${_clean_args:+ }${_tok}"
+			;;
+		nvidia.NVreg_PreserveVideoMemoryAllocations=0)
+			if [ "$_has_pres" -eq 0 ]; then
+				_has_pres=1
+				_clean_args="${_clean_args}${_clean_args:+ }nvidia.NVreg_PreserveVideoMemoryAllocations=0"
+			fi
+			;;
+		nvidia.NVreg_PreserveVideoMemoryAllocations=*)
+			# Strip stale NVreg_PreserveVideoMemoryAllocations=1 (causes GSP Xid 120 +
+			# DisableVblankSemControl oops with nvidia_drm.fbdev=1) so =0 is appended cleanly.
+			;;
+		*)
+			_clean_args="${_clean_args}${_clean_args:+ }${_tok}"
+			;;
 		esac
 	done
 	set +f
+	_args=$_clean_args
 	if [ "$_has_ms_any" -eq 0 ] && [ -n "$_prev_args" ] && cmdline_has_modeset1 "$_prev_args"; then
 		_args="${_args}${_args:+ }nvidia_drm.modeset=1"
 		_has_ms1=1
 	fi
 	if [ "$_has_ms1" -eq 1 ]; then
 		[ "$_has_fb" -eq 0 ] && _args="${_args}${_args:+ }nvidia_drm.fbdev=1"
-		[ "$_has_pres" -eq 0 ] && _args="${_args}${_args:+ }nvidia.NVreg_PreserveVideoMemoryAllocations=1"
+		[ "$_has_pres" -eq 0 ] && _args="${_args}${_args:+ }nvidia.NVreg_PreserveVideoMemoryAllocations=0"
 	fi
 	printf '%s' "$_args"
 }
@@ -653,6 +677,9 @@ if [ "$SUBCMD" = "update" ]; then
 	sync_efi_ucode_images "$ROOT_PFX" "$EFI_SUB"
 
 	write_limine_efi_conf "$EFI_SUB/limine.conf" "$EFF_ID" "$KERNEL_BASE" "$INITRD_NAME" "$CMDLINE" "$UCODE_IMGS"
+	if [ -f "${OPT_EFI_DIR%/}/limine.conf" ]; then
+		write_limine_efi_conf "${OPT_EFI_DIR%/}/limine.conf" "$EFF_ID" "$KERNEL_BASE" "$INITRD_NAME" "$CMDLINE" "$UCODE_IMGS"
+	fi
 	note "updated UEFI Limine files and limine.conf in $EFI_SUB (NVRAM and other bootloaders untouched)"
 	exit 0
 fi
@@ -699,6 +726,9 @@ if [ "$OPT_MODE" = "efi" ]; then
 	sync_efi_ucode_images "$ROOT_PFX" "$EFI_SUB"
 
 	write_limine_efi_conf "$EFI_SUB/limine.conf" "$OPT_BOOT_ID" "$KERNEL_BASE" "$INITRD_NAME" "$CMDLINE" "$UCODE_IMGS"
+	if [ -f "${OPT_EFI_DIR%/}/limine.conf" ]; then
+		write_limine_efi_conf "${OPT_EFI_DIR%/}/limine.conf" "$OPT_BOOT_ID" "$KERNEL_BASE" "$INITRD_NAME" "$CMDLINE" "$UCODE_IMGS"
+	fi
 	note "installed UEFI Limine files to $EFI_SUB"
 
 	if [ "$OPT_NO_NVRAM" -eq 0 ]; then

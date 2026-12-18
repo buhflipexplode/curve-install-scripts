@@ -9,5 +9,5 @@ EFI_DIR="/efi"
 BOOTLOADER_ID="curve"
 
 # Extra kernel command-line arguments appended to root=... rootfstype=... rw.
-# Example: CMDLINE_EXTRA="nvidia_drm.modeset=1 nvidia_drm.fbdev=1 nvidia.NVreg_PreserveVideoMemoryAllocations=1"
+# Example: CMDLINE_EXTRA="nvidia_drm.modeset=1 nvidia_drm.fbdev=1 nvidia.NVreg_PreserveVideoMemoryAllocations=0"
 CMDLINE_EXTRA=""

@@ -53,9 +53,9 @@ assert_not_contains() {
 
 for tool in curvestrap curve-chroot genfstab curve-boot mkinitramfs sv-enable sv-disable repoc-extra cfdisk; do
 	out=$("$REPO_DIR/$tool" --version)
-	assert_contains "$out" "$tool 0.6.7" "$tool --version"
+	assert_contains "$out" "$tool 0.6.8" "$tool --version"
 	out=$("$REPO_DIR/$tool" -V)
-	assert_contains "$out" "$tool 0.6.7" "$tool -V"
+	assert_contains "$out" "$tool 0.6.8" "$tool -V"
 	out=$("$REPO_DIR/$tool" --help)
 	assert_contains "$out" "usage: $tool" "$tool --help"
 	out=$("$REPO_DIR/$tool" -h)
@@ -585,7 +585,7 @@ mk_status=$(CURVE_BOOT_MOUNTINFO="$TMP/empty-mi" "$REPO_DIR/curve-boot" status -
 assert_contains "$mk_status" "UUID=99999999-8888-7777-6666-555555555555" "curve-boot status reports root UUID"
 assert_contains "$mk_status" "Bootloader ID  : curve" "curve-boot status reports auto-detected bootloader ID"
 assert_contains "$mk_status" "nvidia_drm.modeset=1 nvidia_drm.fbdev=1" "curve-boot status reports CMDLINE_EXTRA"
-assert_contains "$mk_lconf" "nvidia_drm.modeset=1 nvidia_drm.fbdev=1 nvidia.NVreg_PreserveVideoMemoryAllocations=1" "curve-boot update appends NVreg_PreserveVideoMemoryAllocations=1 when NVIDIA modeset=1 is active"
+assert_contains "$mk_lconf" "nvidia_drm.modeset=1 nvidia_drm.fbdev=1 nvidia.NVreg_PreserveVideoMemoryAllocations=0" "curve-boot update appends NVreg_PreserveVideoMemoryAllocations=0 when NVIDIA modeset=1 is active"
 
 # ---- 7c. curve-boot early microcode (amd-ucode.img / intel-ucode.img) & NVIDIA cmdline preservation tests ----
 
@@ -625,8 +625,9 @@ timeout: 3
     protocol: linux
     path: boot():/EFI/curve/vmlinuz-6.16.1-curve
     module_path: boot():/EFI/curve/initramfs-6.16.1-curve.img
-    cmdline: root=UUID=99999999-8888-7777-6666-555555555555 rootfstype=kestrel rw console=tty0 nvidia_drm.modeset=1
+    cmdline: root=UUID=99999999-8888-7777-6666-555555555555 rootfstype=kestrel rw console=tty0 nvidia_drm.modeset=1 nvidia.NVreg_PreserveVideoMemoryAllocations=1
 EOF
+cp -f "$MK_EFI/EFI/curve/limine.conf" "$MK_EFI/limine.conf"
 
 CURVE_BOOT_HELPER="$REPO_DIR/curve-boot-helper" \
 CURVE_BOOT_MOUNTINFO="$TMP/empty-mi" \
@@ -637,7 +638,11 @@ CURVE_BOOT_MOUNTINFO="$TMP/empty-mi" \
 	fail "curve-boot update copies both amd-ucode.img and intel-ucode.img"
 
 mk_both_lconf=$(cat "$MK_EFI/EFI/curve/limine.conf")
-assert_contains "$mk_both_lconf" "console=tty0 nvidia_drm.modeset=1 nvidia_drm.fbdev=1 nvidia.NVreg_PreserveVideoMemoryAllocations=1" "curve-boot preserves existing limine.conf nvidia_drm.modeset=1 and completes fbdev=1 + NVreg_PreserveVideoMemoryAllocations=1"
+assert_contains "$mk_both_lconf" "console=tty0 nvidia_drm.modeset=1 nvidia_drm.fbdev=1 nvidia.NVreg_PreserveVideoMemoryAllocations=0" "curve-boot migrates stale NVreg_PreserveVideoMemoryAllocations=1 to =0 and completes fbdev=1"
+assert_not_contains "$mk_both_lconf" "NVreg_PreserveVideoMemoryAllocations=1" "curve-boot removes stale NVreg_PreserveVideoMemoryAllocations=1"
+mk_root_lconf=$(cat "$MK_EFI/limine.conf")
+assert_contains "$mk_root_lconf" "nvidia.NVreg_PreserveVideoMemoryAllocations=0" "curve-boot syncs root-level ESP limine.conf when present"
+assert_not_contains "$mk_root_lconf" "NVreg_PreserveVideoMemoryAllocations=1" "root-level ESP limine.conf drops stale NVreg_PreserveVideoMemoryAllocations=1"
 
 _both_order_ok=$(awk '
 	/amd-ucode\.img$/ { step = 1 }
@@ -662,7 +667,7 @@ mk_intel_lconf=$(cat "$MK_EFI/EFI/curve/limine.conf")
 assert_not_contains "$mk_intel_lconf" "amd-ucode.img" "limine.conf drops removed amd-ucode.img"
 assert_contains "$mk_intel_lconf" "module_path: boot():/EFI/curve/intel-ucode.img" "limine.conf keeps intel-ucode.img"
 _nv_dup_cnt=$(awk '/^[[:space:]]*cmdline:/ { n=split($0,a," "); c=0; for(i=1;i<=n;i++) if(a[i] ~ /NVreg_PreserveVideoMemoryAllocations/) c++; print c; exit }' "$MK_EFI/EFI/curve/limine.conf")
-[ "$_nv_dup_cnt" = "1" ] && pass "NVIDIA NVreg_PreserveVideoMemoryAllocations=1 is idempotent across updates" || fail "NVIDIA NVreg_PreserveVideoMemoryAllocations=1 is idempotent across updates"
+[ "$_nv_dup_cnt" = "1" ] && pass "NVIDIA NVreg_PreserveVideoMemoryAllocations=0 is idempotent across updates" || fail "NVIDIA NVreg_PreserveVideoMemoryAllocations=0 is idempotent across updates"
 
 # Also verify curve-boot install --efi-directory copies microcode and orders module_path before initramfs
 MK_INST_EFI="$TMP/mkinstefi"
@@ -676,7 +681,7 @@ CURVE_BOOT_MOUNTINFO="$TMP/empty-mi" \
 	--root-fstype kestrel --extra-cmdline "nvidia_drm.modeset=1" >/dev/null 2>&1
 [ -s "$MK_INST_EFI/EFI/curve/amd-ucode.img" ] && pass "curve-boot install copies amd-ucode.img to ESP" || fail "curve-boot install copies amd-ucode.img to ESP"
 mk_inst_lconf=$(cat "$MK_INST_EFI/EFI/curve/limine.conf")
-assert_contains "$mk_inst_lconf" "nvidia_drm.modeset=1 nvidia_drm.fbdev=1 nvidia.NVreg_PreserveVideoMemoryAllocations=1" "curve-boot install completes NVIDIA cmdline args"
+assert_contains "$mk_inst_lconf" "nvidia_drm.modeset=1 nvidia_drm.fbdev=1 nvidia.NVreg_PreserveVideoMemoryAllocations=0" "curve-boot install completes NVIDIA cmdline args"
 
 # ---- 8. repoc-extra tests ----
 
